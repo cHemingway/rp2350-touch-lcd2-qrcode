@@ -23,7 +23,7 @@ from datetime import datetime
 
 # Magic header and image dimensions
 MAGIC_HEADER = b"QUIRC_IMG"
-HEADER_SIZE = 9 + 2 + 2  # magic (9 bytes) + width (2 bytes) + height (2 bytes)
+HEADER_SIZE = 9 + 2 + 2 + 1  # magic (9 bytes) + width (2 bytes) + height (2 bytes) + bpp (1 byte)
 IMAGE_WIDTH = 240
 IMAGE_HEIGHT = 320
 IMAGE_SIZE = IMAGE_WIDTH * IMAGE_HEIGHT
@@ -62,21 +62,22 @@ def capture_image(port, baudrate=115200, output_file=None):
             
             print(f"✓ Magic header found after {time.time() - start_time:.1f}s")
             
-            # Read the rest of the header (width and height)
-            dimension_data = ser.read(4)
-            if len(dimension_data) < 4:
+            # Read the rest of the header (width, height, and bits per pixel)
+            dimension_data = ser.read(5)
+            if len(dimension_data) < 5:
                 print(f"✗ Failed to read dimensions")
                 return False
             
             width = struct.unpack('<H', dimension_data[0:2])[0]
             height = struct.unpack('<H', dimension_data[2:4])[0]
-            print(f"✓ Valid header detected: {width}x{height}")
+            bits_per_pixel = dimension_data[4]
+            print(f"✓ Valid header detected: {width}x{height}, {bits_per_pixel}bpp")
             
         except serial.SerialException as e:
             print(f"\n✗ Error searching for header: {e}")
             return False
         
-        expected_size = width * height
+        expected_size = width * height * (bits_per_pixel // 8)
         print(f"Waiting for {expected_size} bytes of image data...")
         
         # Read image data
@@ -99,8 +100,38 @@ def capture_image(port, baudrate=115200, output_file=None):
         print()  # New line after progress
         
         if len(image_data) == expected_size:
-            # Create grayscale image from data
-            img = Image.frombytes('L', (width, height), bytes(image_data))
+            # Determine image mode based on bits per pixel
+            if bits_per_pixel == 8:
+                mode = 'L'  # Grayscale
+                img = Image.frombytes(mode, (width, height), bytes(image_data))
+            elif bits_per_pixel == 16:
+                # RGB565 format - need to convert to RGB888
+                img = Image.new('RGB', (width, height))
+                pixels = img.load()
+                
+                for y in range(height):
+                    for x in range(width):
+                        idx = (y * width + x) * 2
+                        # Read little-endian uint16
+                        pixel = image_data[idx] | (image_data[idx + 1] << 8)
+                        
+                        # Extract RGB565 components
+                        r5 = (pixel >> 11) & 0x1F
+                        g6 = (pixel >> 5) & 0x3F
+                        b5 = pixel & 0x1F
+                        
+                        # Convert to 8-bit per channel
+                        r8 = (r5 << 3) | (r5 >> 2)
+                        g8 = (g6 << 2) | (g6 >> 4)
+                        b8 = (b5 << 3) | (b5 >> 2)
+                        
+                        pixels[x, y] = (r8, g8, b8)
+            elif bits_per_pixel == 24:
+                mode = 'RGB'
+                img = Image.frombytes(mode, (width, height), bytes(image_data))
+            else:
+                print(f"✗ Unsupported bits per pixel: {bits_per_pixel}")
+                return False
             
             # Save as BMP
             img.save(output_file, 'BMP')

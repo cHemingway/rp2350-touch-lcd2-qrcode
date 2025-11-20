@@ -9,9 +9,11 @@
 
 #include "quirc.h"
 
-#define OUTPUT_RAW_BUFFER 1  // Set to 1 to output raw buffer data over serial
+#define OUTPUT_IMAGE 1  // Set to 1 to output raw buffer data over serial
+#define OUTPUT_IMAGE_TYPE 0  // 1 = output camera buffer, 0 = output quirc buffer
 
-#if OUTPUT_RAW_BUFFER
+
+#if OUTPUT_IMAGE
     // Disable printf/fprintf to output only raw buffer data
     #define printf(...) ((void)0)
     #define fprintf(...) ((void)0)
@@ -46,6 +48,7 @@ void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer) {
     uint8_t *quirc_buffer = quirc_begin(qr, NULL, NULL);
 
     // Copy camera buffer to quirc buffer, converting from RGB565 to grayscale
+    // FIXME: Doesn't seem to work correctly?
     for (int i = 0; i < CAM_HEIGHT * CAM_WIDTH; i++)
     {
         uint16_t pixel = ((uint16_t *)camera_buffer)[i];
@@ -62,7 +65,7 @@ void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer) {
         quirc_buffer[i] = (uint8_t)((r * 299 + g * 587 + b * 114) / 1000);
     }
 
-#if OUTPUT_RAW_BUFFER
+#if OUTPUT_IMAGE
     // Output magic header followed by raw buffer data to serial
     const char magic[] = "QUIRC_IMG";
     fwrite(magic, 1, 9, stdout);
@@ -70,7 +73,16 @@ void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer) {
     uint16_t height = CAM_HEIGHT;
     fwrite(&width, sizeof(uint16_t), 1, stdout);
     fwrite(&height, sizeof(uint16_t), 1, stdout);
+    #if OUTPUT_IMAGE_TYPE == 0
+    uint8_t bits_per_pixel = 8;  // Grayscale = 8 bits per pixel
+    fwrite(&bits_per_pixel, sizeof(uint8_t), 1, stdout);
     fwrite(quirc_buffer, 1, CAM_HEIGHT * CAM_WIDTH, stdout);
+    #else
+    uint8_t bits_per_pixel = 16;  // RGB565 = 16 bits per pixel
+    fwrite(&bits_per_pixel, sizeof(uint8_t), 1, stdout);
+    fwrite(camera_buffer, 1, CAM_HEIGHT * CAM_WIDTH * (bits_per_pixel/8), stdout);
+    #endif
+    
     fflush(stdout);
 #endif
 
