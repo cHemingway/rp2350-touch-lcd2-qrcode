@@ -32,6 +32,7 @@ add_subdirectory(lib/Fonts)
 add_subdirectory(lib/GUI)
 add_subdirectory(lib/CAM)
 add_subdirectory(examples)
+aux_source_directory(./ext/quirc/lib DIR_quirc_SRCS)
 
 # add header file directory
 include_directories(examples)
@@ -39,10 +40,12 @@ include_directories(./lib/Config)
 include_directories(./lib/GUI)
 include_directories(./lib/LCD)
 include_directories(./lib/CAM)
+include_directories(./ext/quirc/lib)
 
 # generate executable file
 add_executable(main 
 main.c
+${DIR_quirc_SRCS}
 )
 
 pico_generate_pio_header(main ${CMAKE_CURRENT_LIST_DIR}/lib/CAM/picampinos.pio OUTPUT_DIR ${CMAKE_CURRENT_LIST_DIR}/lib/CAM)
