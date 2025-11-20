@@ -1,5 +1,6 @@
 ﻿#include <stdio.h>
 #include <malloc.h>
+#include <string.h>
 
 #include "LCD_Test.h"
 #include "LCD_2in.h"
@@ -7,6 +8,15 @@
 #include "cam.h"
 
 #include "quirc.h"
+
+#define OUTPUT_RAW_BUFFER 1  // Set to 1 to output raw buffer data over serial
+
+#if OUTPUT_RAW_BUFFER
+    // Disable printf/fprintf to output only raw buffer data
+    #define printf(...) ((void)0)
+    #define fprintf(...) ((void)0)
+    #define perror(...) ((void)0)
+#endif
 
 #define CAM_HEIGHT 320
 #define CAM_WIDTH  240
@@ -43,7 +53,7 @@ void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer) {
         uint8_t g = (pixel >> 5) & 0x3F;
         uint8_t b = pixel & 0x1F;
 
-        // Convert to 8-bit per channel
+        // Convert 5 bit and 6 bit color to 8 bit
         r = (r << 3) | (r >> 2);
         g = (g << 2) | (g >> 4);
         b = (b << 3) | (b >> 2);
@@ -51,6 +61,18 @@ void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer) {
         // Convert to grayscale
         quirc_buffer[i] = (uint8_t)((r * 299 + g * 587 + b * 114) / 1000);
     }
+
+#if OUTPUT_RAW_BUFFER
+    // Output magic header followed by raw buffer data to serial
+    const char magic[] = "QUIRC_IMG";
+    fwrite(magic, 1, 9, stdout);
+    uint16_t width = CAM_WIDTH;
+    uint16_t height = CAM_HEIGHT;
+    fwrite(&width, sizeof(uint16_t), 1, stdout);
+    fwrite(&height, sizeof(uint16_t), 1, stdout);
+    fwrite(quirc_buffer, 1, CAM_HEIGHT * CAM_WIDTH, stdout);
+    fflush(stdout);
+#endif
 
     // Notify quirc that the image is ready
     quirc_end(qr);
@@ -107,13 +129,11 @@ int main(void)
     {
         if (buffer_ready)
         {
-            char buf[30];
-
             buffer_ready = false;  // Reset the flag
+            // TODO: How can we avoid tearing here?
+
             int64_t capture_time = absolute_time_diff_us(loop_time, get_absolute_time());
             loop_time = get_absolute_time();
-            printf("Capture Time: %lld ms\r\n", capture_time/1000);
-            printf("fps: %.2f\r\n", 1000000.0 / capture_time);
 
             // Process and display image
             absolute_time_t start_time = get_absolute_time();
@@ -123,7 +143,7 @@ int main(void)
 
             // Process camera buffer for QR code, TODO: run on 2nd core
             MEASURE_TIME("camera_to_quirc", 
-                camera_to_quirc(g_qr, cam_ptr);
+                camera_to_quirc(g_qr, Paint.Image);
             );
 
             int num_codes = quirc_count(g_qr);
@@ -148,11 +168,12 @@ int main(void)
                 // Decode the QR code
                 err = quirc_decode(&code, &data);
                 if (err == QUIRC_ERROR_DATA_ECC) { // Handle mirrored QR codes
-                   quirc_flip(&code);
+                    quirc_flip(&code);
                     err = quirc_decode(&code, &data);
                 }
 
                 if (err == QUIRC_SUCCESS) {
+                    char buf[30];
                     printf("QR Code Data: %.*s\n", data.payload_len, data.payload);
                     sprintf(buf, "%19s", data.payload);
                     Paint_DrawString_EN(300, 10, buf, &Font12, WHITE, BLACK);
@@ -165,13 +186,15 @@ int main(void)
             printf("Processing Time: %lld ms\r\n", process_time/1000);
 
             // Display FPS on LCD
-            float fps = 1000000.0f / capture_time;
-            sprintf(buf, "FPS: %02.2f", fps);
-            Paint_DrawString_EN(10, 10, buf, &Font16, WHITE, BLACK);
-            LCD_2IN_Display((UBYTE *)BlackImage);
-
-            // Display memory usage
-            print_memory_usage();
+            printf("Capture Time: %lld ms\r\n", capture_time/1000);
+            {
+                float fps = 1000000.0f / capture_time;
+                printf("fps: %.2f\r\n", fps);
+                char buf[30];
+                sprintf(buf, "FPS: %02.2f", fps);
+                Paint_DrawString_EN(10, 10, buf, &Font16, WHITE, BLACK);
+                LCD_2IN_Display((UBYTE *)BlackImage);
+            }
             
             printf("\n\n");
         }
