@@ -1,6 +1,7 @@
 ﻿#include <stdio.h>
 #include <malloc.h>
 #include <string.h>
+#include <stdbool.h>
 
 #include "LCD_Test.h"
 #include "LCD_2in.h"
@@ -43,15 +44,16 @@ void print_memory_usage() {
     printf("Largest free block: %d bytes\n", info.ordblks);
 }
 
-void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer) {
+void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer, bool msb_first) {
     // Get pointer to quirc image buffer
     uint8_t *quirc_buffer = quirc_begin(qr, NULL, NULL);
 
     // Copy camera buffer to quirc buffer, converting from RGB565 to grayscale
-    // FIXME: Doesn't seem to work correctly?
-    for (int i = 0; i < CAM_HEIGHT * CAM_WIDTH; i++)
+    for (int i = 0, idx = 0; i < CAM_HEIGHT * CAM_WIDTH; i++, idx += 2)
     {
-        uint16_t pixel = ((uint16_t *)camera_buffer)[i];
+        uint16_t pixel = msb_first
+            ? ((uint16_t)camera_buffer[idx] << 8) | camera_buffer[idx + 1]
+            : ((uint16_t)camera_buffer[idx]) | ((uint16_t)camera_buffer[idx + 1] << 8);
         uint8_t r = (pixel >> 11) & 0x1F;
         uint8_t g = (pixel >> 5) & 0x3F;
         uint8_t b = pixel & 0x1F;
@@ -61,8 +63,9 @@ void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer) {
         g = (g << 2) | (g >> 4);
         b = (b << 3) | (b >> 2);
 
-        // Convert to grayscale
-        quirc_buffer[i] = (uint8_t)((r * 299 + g * 587 + b * 114) / 1000);
+        // Convert to grayscale using 32-bit accumulator to avoid overflow
+        uint32_t gray = (uint32_t)r * 299u + (uint32_t)g * 587u + (uint32_t)b * 114u;
+        quirc_buffer[i] = (uint8_t)(gray / 1000u);
     }
 
 #if OUTPUT_IMAGE
@@ -80,7 +83,13 @@ void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer) {
     #else
     uint8_t bits_per_pixel = 16;  // RGB565 = 16 bits per pixel
     fwrite(&bits_per_pixel, sizeof(uint8_t), 1, stdout);
-    fwrite(camera_buffer, 1, CAM_HEIGHT * CAM_WIDTH * (bits_per_pixel/8), stdout);
+    for (int i = 0, idx = 0; i < CAM_HEIGHT * CAM_WIDTH; i++, idx += 2) {
+        uint16_t pixel = msb_first
+            ? ((uint16_t)camera_buffer[idx] << 8) | camera_buffer[idx + 1]
+            : ((uint16_t)camera_buffer[idx]) | ((uint16_t)camera_buffer[idx + 1] << 8);
+        uint8_t out[2] = { (uint8_t)(pixel & 0xFF), (uint8_t)(pixel >> 8) };
+        fwrite(out, 1, 2, stdout);
+    }
     #endif
     
     fflush(stdout);
@@ -155,7 +164,7 @@ int main(void)
 
             // Process camera buffer for QR code, TODO: run on 2nd core
             MEASURE_TIME("camera_to_quirc", 
-                camera_to_quirc(g_qr, Paint.Image);
+                camera_to_quirc(g_qr, Paint.Image, true);
             );
 
             int num_codes = quirc_count(g_qr);
