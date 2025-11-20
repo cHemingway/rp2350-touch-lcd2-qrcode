@@ -1,2 +1,5 @@
 build
 uf2
+
+# Debug images
+*.bmp
