@@ -11,7 +11,7 @@
 #include "quirc.h"
 
 #ifndef OUTPUT_IMAGE
-#define OUTPUT_IMAGE 1  // Set to 1 to output raw buffer data over serial
+#define OUTPUT_IMAGE 0  // Set to 1 to output raw buffer data over serial
 #endif
 #ifndef OUTPUT_IMAGE_TYPE
 #define OUTPUT_IMAGE_TYPE 0  // 1 = output camera buffer, 0 = output quirc buffer
