@@ -31,11 +31,9 @@ add_subdirectory(lib/LCD)
 add_subdirectory(lib/Fonts)
 add_subdirectory(lib/GUI)
 add_subdirectory(lib/CAM)
-add_subdirectory(examples)
 aux_source_directory(./ext/quirc/lib DIR_quirc_SRCS)
 
 # add header file directory
-include_directories(examples)
 include_directories(./lib/Config)
 include_directories(./lib/GUI)
 include_directories(./lib/LCD)
@@ -57,8 +55,7 @@ pico_enable_stdio_uart(main 1)
 # create map/bin/hex/uf2 file etc.
 pico_add_extra_outputs(main)
 
-target_link_libraries(main 
-    examples 
+target_link_libraries(main  
     LCD 
     GUI 
     Fonts 
