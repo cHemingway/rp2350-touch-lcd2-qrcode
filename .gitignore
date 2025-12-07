@@ -3,3 +3,6 @@ uf2
 
 # Debug images
 *.bmp
+
+# OSX
+.DS_Store
