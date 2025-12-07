@@ -113,7 +113,7 @@ int main(void)
     /* LCD Init */
     printf("2inch LCD demo...\r\n");
     LCD_2IN_Init(VERTICAL);
-    LCD_2IN_Clear(WHITE);
+    LCD_2IN_Clear(BLACK);
     DEV_SET_PWM(100);
 
     UDOUBLE Imagesize = LCD_2IN_HEIGHT*LCD_2IN_WIDTH*2;
