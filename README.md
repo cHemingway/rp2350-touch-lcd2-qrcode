@@ -15,5 +15,4 @@ Standard pico project, use VSCode Pico extension or the full pico SDK command li
 ### TODO/Issues
 - Considerable image tearing prevents QR code decoding working
     - Not enough RAM for double buffering currently, so need to stop frame and retry
-- Image on display is mirrored, including backwards text
 - USB data transfer is very slow, reduces down to 0.2 FPS

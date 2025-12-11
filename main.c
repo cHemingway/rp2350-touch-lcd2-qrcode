@@ -217,7 +217,10 @@ int main(void)
                 printf("fps: %.2f\r\n", fps);
                 char buf[30];
                 sprintf(buf, "FPS: %02.2f", fps);
+                // Show text mirrored, to undo mirrored display
+                Paint_SetMirroring(MIRROR_HORIZONTAL);
                 Paint_DrawString_EN(10, 10, buf, &Font16, WHITE, BLACK);
+                Paint_SetMirroring(MIRROR_NONE); 
                 LCD_2IN_Display((UBYTE *)BlackImage);
             }
             
