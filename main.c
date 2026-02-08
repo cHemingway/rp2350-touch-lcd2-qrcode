@@ -28,6 +28,9 @@
 #define CAM_HEIGHT 320
 #define CAM_WIDTH  240
 
+#define DEBUG_GPIO_A    28
+#define DEBUG_GPIO_B    29
+
 // Macro to measure time for a block of code (uses absolute_time_t)
 #define MEASURE_TIME(name, block) \
     do { \
@@ -38,6 +41,23 @@
     } while (0)
 
 struct quirc *g_qr;
+
+void debug_gpio_setup(void)
+{
+    gpio_init(DEBUG_GPIO_A);
+    gpio_set_dir(DEBUG_GPIO_A, GPIO_OUT);
+    gpio_put(DEBUG_GPIO_A, 0);
+
+    gpio_init(DEBUG_GPIO_B);
+    gpio_set_dir(DEBUG_GPIO_B, GPIO_OUT);
+    gpio_put(DEBUG_GPIO_B, 0);
+}
+
+void debug_gpio_set(bool a, bool b)
+{
+    gpio_put(DEBUG_GPIO_A, a);
+    gpio_put(DEBUG_GPIO_B, b);
+}
 
 void print_memory_usage() {
     struct mallinfo info = mallinfo();
@@ -110,6 +130,9 @@ int main(void)
     }
     DEV_SET_PWM(0);
 
+    /* Debug GPIO setup */
+    debug_gpio_setup();
+
     /* LCD Init */
     printf("2inch LCD demo...\r\n");
     LCD_2IN_Init(VERTICAL);
@@ -154,6 +177,7 @@ int main(void)
     {
         if (buffer_ready)
         {
+            debug_gpio_set(true, true);
             buffer_ready = false;  // Reset the flag
             // TODO: How can we avoid tearing here?
 
@@ -170,6 +194,8 @@ int main(void)
             MEASURE_TIME("camera_to_quirc", 
                 camera_to_quirc(g_qr, Paint.Image, true);
             );
+
+            debug_gpio_set(false, true);
 
             int num_codes = quirc_count(g_qr);
 
@@ -223,6 +249,8 @@ int main(void)
                 Paint_SetMirroring(MIRROR_NONE); 
                 LCD_2IN_Display((UBYTE *)BlackImage);
             }
+
+            debug_gpio_set(false, false);
             
             printf("\n\n");
         }
