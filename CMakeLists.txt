@@ -48,26 +48,30 @@ ${DIR_quirc_SRCS}
 
 pico_generate_pio_header(main ${CMAKE_CURRENT_LIST_DIR}/lib/CAM/picampinos.pio OUTPUT_DIR ${CMAKE_CURRENT_LIST_DIR}/lib/CAM)
 
-# --- OUTPUT_IMAGE: UVC camera mode vs normal CDC stdio ---
-option(OUTPUT_IMAGE "Stream camera as USB Video Class device" OFF)
-
-if(OUTPUT_IMAGE)
-    # UVC mode: disable USB stdio, use UART for printf, add UVC sources
-    pico_enable_stdio_usb(main 0)
-    target_compile_definitions(main PRIVATE OUTPUT_IMAGE=1)
-    target_sources(main PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/usb/usb_descriptors.c
-    )
-    # Our tusb_config.h must be found BEFORE the SDK's default
-    target_include_directories(main BEFORE PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/usb
-    )
-    target_link_libraries(main tinyusb_device tinyusb_board)
-else()
-    # Normal mode: USB CDC for printf
-    pico_enable_stdio_usb(main 1)
-    target_compile_definitions(main PRIVATE OUTPUT_IMAGE=0)
-endif()
+# --- Composite CDC + UVC mode: USB serial + camera stream ---
+# pico_stdio_usb provides CDC printf + reset interface;
+# tinyusb_device lets us supply custom composite descriptors.
+pico_enable_stdio_usb(main 1)
+target_compile_definitions(main PRIVATE
+    # Re-enable reset interfaces (SDK disables them when LIB_TINYUSB_DEVICE is set)
+    PICO_STDIO_USB_ENABLE_RESET_VIA_VENDOR_INTERFACE=1
+    PICO_STDIO_USB_ENABLE_RESET_VIA_BAUD_RATE=1
+    # Defaults normally set by pico/stdio_usb.h, but reset_interface.c
+    # doesn't include that header so we must provide them explicitly.
+    PICO_STDIO_USB_RESET_INTERFACE_SUPPORT_RESET_TO_BOOTSEL=1
+    PICO_STDIO_USB_RESET_INTERFACE_SUPPORT_RESET_TO_FLASH_BOOT=1
+    PICO_STDIO_USB_RESET_MAGIC_BAUD_RATE=1200
+    PICO_STDIO_USB_RESET_BOOTSEL_INTERFACE_DISABLE_MASK=0
+    PICO_STDIO_USB_RESET_RESET_TO_FLASH_DELAY_MS=100
+)
+target_sources(main PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/usb/usb_descriptors.c
+)
+# Our tusb_config.h must be found BEFORE the SDK's default
+target_include_directories(main BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/usb
+)
+target_link_libraries(main tinyusb_device tinyusb_board)
 
 pico_enable_stdio_uart(main 1)
 

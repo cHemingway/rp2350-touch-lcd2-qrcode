@@ -3,7 +3,6 @@
 ## Build & Flash
 - Target board is [Waveshare RP2350-Touch-LCD-2](https://www.waveshare.com/wiki/RP2350-Touch-LCD-2) running Pico2 via Pico SDK 2.0 (see [CMakeLists.txt](CMakeLists.txt)).
 - Preferred workflow: `cmake -B build -S . -DPICO_BOARD=pico2` followed by `ninja -C build`; VS Code task "Compile Project" wraps the same ninja command and "Run Project" loads the UF2 with picotool.
-- Enable UVC camera debug mode with `-DOUTPUT_IMAGE=ON` at configure time (see Debugging section below).
 - Libraries under [lib](lib) are standalone CMake targets; touching their headers forces broader rebuilds, so confine app-specific logic to [main.c](main.c) when possible.
 
 ## Runtime Architecture
@@ -25,10 +24,12 @@
 - Mirrored payloads are retried with `quirc_flip()` when `QUIRC_ERROR_DATA_ECC` occurs; follow this pattern for any extra decode passes or filtering.
 - Payload display truncates to 19 chars (`sprintf(buf, "%19s", data.payload)`), so update the UI string or font metrics in [lib/Fonts](lib/Fonts) if longer text is needed.
 
-## Debugging & Telemetry
-- Enable `-DOUTPUT_IMAGE=ON` to build as a USB Video Class (UVC) camera device. The board appears as "RP2350 Touch LCD Camera" and streams YUY2 240×320 over bulk USB. Capture with `ffmpeg -f avfoundation -i "UVC Control" -frames:v 1 -update 1 capture.bmp` (macOS) or any UVC-capable viewer.
-- UVC mode disables USB CDC stdio (printf goes to UART only). The descriptors and TinyUSB config live in [usb/](usb/); the RGB565→YUY2 conversion and frame submission happen in [main.c](main.c) via `rgb565_to_yuy2_inplace()` and `tud_video_n_frame_xfer()`.
-- After flashing a UVC build, picotool cannot reach the device (no CDC). Hold BOOT to re-enter BOOTSEL for re-flashing, or rebuild without `-DOUTPUT_IMAGE` to restore normal USB CDC mode.
+## USB Composite Device & Debugging
+- The firmware always builds as a composite USB device exposing **CDC serial** (printf + picotool reset), a **vendor reset interface**, and a **UVC camera stream**. The board appears as "RP2350 Touch LCD Camera" and streams YUY2 240×320 over bulk USB. Capture with `ffmpeg -f avfoundation -i "UVC Control" -frames:v 1 -update 1 capture.bmp` (macOS) or any UVC-capable viewer.
+- Because the composite device includes CDC + the SDK's vendor reset interface, `picotool load -fx` and `picotool reboot` work without pressing the BOOT button.
+- The composite descriptors and TinyUSB config live in [usb/](usb/). `pico_enable_stdio_usb` is active alongside `tinyusb_device`; the SDK's `stdio_usb_descriptors.c` is automatically suppressed by the `LIB_TINYUSB_DEVICE` guard so our custom descriptors take precedence.
+- `tud_init()` must be called **before** `DEV_Module_Init()` because `stdio_usb_init()` (called from `stdio_init_all()`) asserts `tud_inited()` when `LIB_TINYUSB_DEVICE` is defined. The main loop's `tud_task()` services both CDC and UVC.
+- The RGB565→YUY2 conversion and frame submission happen in [main.c](main.c) via `rgb565_to_yuy2_inplace()` and `tud_video_n_frame_xfer()`.
 - GPIO28/29 are reserved for analyzer-friendly toggles via `debug_gpio_*()` in [main.c](main.c); avoid reusing them unless you also drop the debug hooks.
 
 ## Contribution Tips

@@ -1,9 +1,14 @@
 /*
- * TinyUSB configuration for UVC camera mode (OUTPUT_IMAGE=1).
+ * TinyUSB configuration for composite CDC + UVC mode (OUTPUT_IMAGE=1).
  *
  * When OUTPUT_IMAGE is disabled the Pico SDK's own pico_stdio_usb provides
  * a CDC-based tusb_config.h instead; this file is only on the include path
- * during OUTPUt_IMAGE builds.
+ * during OUTPUT_IMAGE builds.
+ *
+ * The composite device exposes:
+ *   - CDC ACM   (USB serial for printf / picotool reset)
+ *   - Vendor    (picotool BOOTSEL reset interface, handled by SDK)
+ *   - UVC       (camera streaming)
  */
 
 #ifndef _TUSB_CONFIG_H_
@@ -56,6 +61,13 @@ extern "C" {
 #ifndef CFG_TUD_ENDPOINT0_SIZE
 #define CFG_TUD_ENDPOINT0_SIZE  64
 #endif
+
+/*----------------------------------------------------------------
+ * CDC Class  (USB serial for printf + picotool baud-rate reset)
+ *----------------------------------------------------------------*/
+#define CFG_TUD_CDC                1
+#define CFG_TUD_CDC_RX_BUFSIZE     256
+#define CFG_TUD_CDC_TX_BUFSIZE     256
 
 /*----------------------------------------------------------------
  * Video Class (UVC)

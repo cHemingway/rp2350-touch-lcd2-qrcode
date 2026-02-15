@@ -10,14 +10,8 @@
 
 #include "quirc.h"
 
-#ifndef OUTPUT_IMAGE
-#define OUTPUT_IMAGE 0  // Set to 1 to enable USB Video Class camera output
-#endif
-
-#if OUTPUT_IMAGE
 #include "tusb.h"
 #include "usb_descriptors.h"
-#endif
 
 #define CAM_HEIGHT 320
 #define CAM_WIDTH  240
@@ -90,27 +84,26 @@ void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer, bool msb_first) {
     quirc_end(qr);
 }
 
-#if OUTPUT_IMAGE
 /*----------------------------------------------------------------
  * UVC helpers
  *----------------------------------------------------------------*/
 static volatile bool uvc_tx_busy = false;
 static unsigned      uvc_interval_ms = 1000 / UVC_FRAME_RATE;
 
-/* Convert the Paint buffer from RGB565 (MSB-first) to YUY2 in-place.
- * Both formats are 16 bpp so the buffer size stays the same.
- * YUY2 packs two pixels as [Y0 Cb Y1 Cr].                         */
+/* Convert RGB565 (MSB-first) to YUY2 in-place.
+ * Both formats are 16 bpp so no size change.
+ * YUY2 packs two pixels as [Y0 Cb Y1 Cr].
+ * Called AFTER LCD_2IN_Display(), so the buffer is no longer needed
+ * as RGB565 until Paint_DrawImage() repopulates it from cam_ptr. */
 static void rgb565_to_yuy2_inplace(uint8_t *buf, uint16_t w, uint16_t h)
 {
     uint32_t total_pairs = (uint32_t)w * h / 2;
     for (uint32_t p = 0; p < total_pairs; p++) {
-        uint32_t off = p * 4;  /* 4 bytes per pixel-pair in either format */
+        uint32_t off = p * 4;
 
-        /* Read two RGB565 pixels (MSB-first byte order in Paint buffer) */
         uint16_t px0 = ((uint16_t)buf[off + 0] << 8) | buf[off + 1];
         uint16_t px1 = ((uint16_t)buf[off + 2] << 8) | buf[off + 3];
 
-        /* Extract & expand to 8-bit per channel */
         int r0 = (px0 >> 11) & 0x1F; r0 = (r0 << 3) | (r0 >> 2);
         int g0 = (px0 >>  5) & 0x3F; g0 = (g0 << 2) | (g0 >> 4);
         int b0 =  px0        & 0x1F; b0 = (b0 << 3) | (b0 >> 2);
@@ -119,13 +112,11 @@ static void rgb565_to_yuy2_inplace(uint8_t *buf, uint16_t w, uint16_t h)
         int g1 = (px1 >>  5) & 0x3F; g1 = (g1 << 2) | (g1 >> 4);
         int b1 =  px1        & 0x1F; b1 = (b1 << 3) | (b1 >> 2);
 
-        /* BT.601 studio-swing Y'CbCr */
         int y0 = (( 66 * r0 + 129 * g0 +  25 * b0 + 128) >> 8) +  16;
         int y1 = (( 66 * r1 + 129 * g1 +  25 * b1 + 128) >> 8) +  16;
         int cb = ((-38 * r0 -  74 * g0 + 112 * b0 + 128) >> 8) + 128;
         int cr = ((112 * r0 -  94 * g0 -  18 * b0 + 128) >> 8) + 128;
 
-        /* Clamp just in case */
         if (y0 < 16) y0 = 16; else if (y0 > 235) y0 = 235;
         if (y1 < 16) y1 = 16; else if (y1 > 235) y1 = 235;
         if (cb < 16) cb = 16; else if (cb > 240) cb = 240;
@@ -153,10 +144,14 @@ int tud_video_commit_cb(uint_fast8_t ctl_idx, uint_fast8_t stm_idx,
     if (uvc_interval_ms == 0) uvc_interval_ms = 1;
     return VIDEO_ERROR_NONE;
 }
-#endif /* OUTPUT_IMAGE */
 
 int main(void)
 {
+    /* tud_init() must be called before DEV_Module_Init() because
+     * stdio_init_all() → stdio_usb_init() asserts tud_inited()
+     * when LIB_TINYUSB_DEVICE is defined. */
+    tud_init(BOARD_TUD_RHPORT);
+
     if(DEV_Module_Init()!=0){
         return -1;
     }
@@ -165,11 +160,7 @@ int main(void)
     /* Debug GPIO setup */
     debug_gpio_setup();
 
-#if OUTPUT_IMAGE
-    /* Initialize TinyUSB for UVC camera mode */
-    tud_init(BOARD_TUD_RHPORT);
-    printf("USB Video Class init (UVC camera mode)\r\n");
-#endif
+    printf("USB composite device init (CDC + UVC camera)\r\n");
 
     /* LCD Init */
     printf("2inch LCD demo...\r\n");
@@ -213,15 +204,9 @@ int main(void)
     absolute_time_t loop_time = get_absolute_time();
     while(1)
     {
-#if OUTPUT_IMAGE
         tud_task();  /* service USB — must be called frequently */
-#endif
 
-        if (buffer_ready
-#if OUTPUT_IMAGE
-            && !uvc_tx_busy  /* wait for previous UVC frame transfer to finish */
-#endif
-        )
+        if (buffer_ready)
         {
             debug_gpio_set(true, true);
             buffer_ready = false;  // Reset the flag
@@ -295,18 +280,20 @@ int main(void)
                 LCD_2IN_Display((UBYTE *)BlackImage);
             }
 
-#if OUTPUT_IMAGE
             /* Stream the displayed frame over UVC.
-             * Convert Paint buffer from RGB565 to YUY2 in-place, then submit.
-             * The buffer must stay valid until tud_video_frame_xfer_complete_cb
-             * fires, so we skip new frames while tx_busy is set. */
-            if (tud_video_n_streaming(0, 0)) {
+             * Convert Paint.Image to YUY2 in-place — this is safe because
+             * LCD_2IN_Display() has already sent the RGB565 data, and the
+             * next Paint_DrawImage() will overwrite it with fresh cam_ptr. */
+            if (tud_video_n_streaming(0, 0) && !uvc_tx_busy) {
                 rgb565_to_yuy2_inplace(Paint.Image, CAM_WIDTH, CAM_HEIGHT);
                 uvc_tx_busy = true;
                 tud_video_n_frame_xfer(0, 0, (void *)Paint.Image,
                                        UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 2);
+            } else if (!tud_video_n_streaming(0, 0)) {
+                /* Host stopped streaming — clear busy flag so we don't
+                 * wait forever for a callback that will never come. */
+                uvc_tx_busy = false;
             }
-#endif
 
             debug_gpio_set(false, false);
             

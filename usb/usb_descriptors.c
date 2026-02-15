@@ -1,20 +1,27 @@
 /*
- * USB Video Class descriptors for RP2350-Touch-LCD-2 camera output.
+ * Composite USB descriptors for RP2350-Touch-LCD-2 (OUTPUT_IMAGE=1).
  *
- * Single-configuration UVC device streaming YUY2 240×320 over a bulk endpoint.
- * Based on the TinyUSB video_capture example (MIT-licensed, Koji Kitayama).
+ * Exposes three functions on a single configuration:
+ *   ITF 0-1  CDC ACM    – USB serial (printf, picotool baud-rate reset)
+ *   ITF 2    Vendor     – picotool BOOTSEL reset (handled by SDK reset_interface)
+ *   ITF 3-4  UVC        – YUY2 240×320 bulk camera stream
+ *
+ * The Vendor Reset interface MUST be ITF 2 to match the SDK's hardcoded
+ * USBD_ITF_RPI_RESET used in the MS OS 2.0 descriptor set.
  */
 
 #include "tusb.h"
 #include "usb_descriptors.h"
+#include "pico/usb_reset_interface.h"   /* RESET_INTERFACE_SUBCLASS/PROTOCOL */
 #include <string.h>
 
 /*----------------------------------------------------------------
  * IDs
  *----------------------------------------------------------------*/
 #define USB_VID   0x2E8A   /* Raspberry Pi */
-#define USB_PID   0x1050   /* Custom PID for UVC camera */
-#define USB_BCD   0x0200
+#define USB_PID   0x0009   /* Raspberry Pi Pico SDK CDC (RP2350) — must match
+                              picotool's known PID list for force-reset to work */
+#define USB_BCD   0x0210   /* USB 2.1 for BOS descriptor support */
 
 /* String descriptor indices */
 enum {
@@ -22,6 +29,7 @@ enum {
     STRID_MANUFACTURER,
     STRID_PRODUCT,
     STRID_SERIAL,
+    STRID_CDC,
     STRID_UVC_CONTROL,
     STRID_UVC_STREAMING,
 };
@@ -31,8 +39,9 @@ static char const *string_desc_arr[] = {
     "Waveshare",                  /* 1: Manufacturer */
     "RP2350 Touch LCD Camera",    /* 2: Product */
     NULL,                         /* 3: Serial (auto) */
-    "UVC Control",                /* 4 */
-    "UVC Streaming",              /* 5 */
+    "CDC Serial",                 /* 4 */
+    "UVC Control",                /* 5 */
+    "UVC Streaming",              /* 6 */
 };
 
 /*----------------------------------------------------------------
@@ -42,7 +51,7 @@ static tusb_desc_device_t const desc_device = {
     .bLength            = sizeof(tusb_desc_device_t),
     .bDescriptorType    = TUSB_DESC_DEVICE,
     .bcdUSB             = USB_BCD,
-    /* IAD composite-style class codes */
+    /* IAD composite-style device class codes */
     .bDeviceClass       = TUSB_CLASS_MISC,
     .bDeviceSubClass    = MISC_SUBCLASS_COMMON,
     .bDeviceProtocol    = MISC_PROTOCOL_IAD,
@@ -61,208 +70,146 @@ uint8_t const *tud_descriptor_device_cb(void) {
 }
 
 /*----------------------------------------------------------------
- * Configuration descriptor  (struct-based, mirrors TinyUSB example)
+ * Configuration descriptor  (byte-array using TinyUSB macros)
  *----------------------------------------------------------------*/
+
+/* Interface numbers – order matters for SDK reset interface compatibility */
+enum {
+    ITF_NUM_CDC_CTRL   = 0,
+    ITF_NUM_CDC_DATA   = 1,
+    ITF_NUM_VENDOR_RST = 2,   /* must match SDK's USBD_ITF_RPI_RESET */
+    ITF_NUM_VIDEO_CTRL = 3,
+    ITF_NUM_VIDEO_STRM = 4,
+    ITF_NUM_TOTAL      = 5,
+};
+
+/* Endpoint addresses */
+#define EPNUM_CDC_NOTIF   0x81
+#define EPNUM_CDC_OUT     0x02
+#define EPNUM_CDC_IN      0x82
+#define EPNUM_VIDEO_IN    0x83
+
+/* CDC notification EP packet size */
+#define CDC_NOTIF_SIZE    8
 
 /* UVC entity IDs */
 #define UVC_ENTITY_CAP_INPUT_TERMINAL   0x01
 #define UVC_ENTITY_CAP_OUTPUT_TERMINAL  0x02
 #define UVC_CLOCK_FREQUENCY             27000000
 
-/* Interface numbers */
-enum {
-    ITF_NUM_VIDEO_CONTROL,
-    ITF_NUM_VIDEO_STREAMING,
-    ITF_NUM_TOTAL,
+/* UVC class-specific descriptor sub-lengths (excluding standard ITF/EP)
+ * passed to the TinyUSB macros that auto-add their own header sizes.   */
+#define UVC_VC_SUB_LEN   (TUD_VIDEO_DESC_CAMERA_TERM_LEN + \
+                          TUD_VIDEO_DESC_OUTPUT_TERM_LEN)
+
+#define UVC_VS_SUB_LEN   (TUD_VIDEO_DESC_CS_VS_FMT_UNCOMPR_LEN + \
+                          TUD_VIDEO_DESC_CS_VS_FRM_UNCOMPR_CONT_LEN + \
+                          TUD_VIDEO_DESC_CS_VS_COLOR_MATCHING_LEN)
+
+/* Total config descriptor length */
+#define CONFIG_TOTAL_LEN  (TUD_CONFIG_DESC_LEN + \
+                           TUD_CDC_DESC_LEN + \
+                           9 /* vendor reset interface */ + \
+                           TUD_VIDEO_DESC_IAD_LEN + \
+                           TUD_VIDEO_DESC_STD_VC_LEN + \
+                           TUD_VIDEO_DESC_CS_VC_LEN + 1 /* 1 streaming itf */ + \
+                           TUD_VIDEO_DESC_CAMERA_TERM_LEN + \
+                           TUD_VIDEO_DESC_OUTPUT_TERM_LEN + \
+                           TUD_VIDEO_DESC_STD_VS_LEN + \
+                           TUD_VIDEO_DESC_CS_VS_IN_LEN + 1 /* 1 format * 1 ctrl */ + \
+                           TUD_VIDEO_DESC_CS_VS_FMT_UNCOMPR_LEN + \
+                           TUD_VIDEO_DESC_CS_VS_FRM_UNCOMPR_CONT_LEN + \
+                           TUD_VIDEO_DESC_CS_VS_COLOR_MATCHING_LEN + \
+                           7 /* bulk EP */)
+
+static uint8_t const desc_fs_configuration[] = {
+
+    /* ---- Configuration descriptor ---- */
+    TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN,
+                          0x00, 100),
+
+    /* ============================================================
+     * CDC ACM  (ITF 0 + 1, EP 0x81 notif, EP 0x02/0x82 data)
+     * ============================================================ */
+    TUD_CDC_DESCRIPTOR(ITF_NUM_CDC_CTRL, STRID_CDC,
+                       EPNUM_CDC_NOTIF, CDC_NOTIF_SIZE,
+                       EPNUM_CDC_OUT, EPNUM_CDC_IN, 64),
+
+    /* ============================================================
+     * Vendor Reset interface  (ITF 2, 0 endpoints)
+     * Claimed by SDK's reset_interface.c via usbd_app_driver_get_cb.
+     * ============================================================ */
+    9, TUSB_DESC_INTERFACE,
+       ITF_NUM_VENDOR_RST, 0,          /* bInterfaceNumber, bAlternateSetting */
+       0,                              /* bNumEndpoints */
+       TUSB_CLASS_VENDOR_SPECIFIC,
+       RESET_INTERFACE_SUBCLASS,
+       RESET_INTERFACE_PROTOCOL,
+       0,                              /* iInterface */
+
+    /* ============================================================
+     * UVC Video  (ITF 3 control + ITF 4 streaming, EP 0x83 bulk)
+     * ============================================================ */
+
+    /* -- IAD -- */
+    TUD_VIDEO_DESC_IAD(ITF_NUM_VIDEO_CTRL, 2, 0),
+
+    /* -- Video Control interface -- */
+    TUD_VIDEO_DESC_STD_VC(ITF_NUM_VIDEO_CTRL, 0, STRID_UVC_CONTROL),
+
+    /* CS VC Header (1 streaming interface: ITF_NUM_VIDEO_STRM) */
+    TUD_VIDEO_DESC_CS_VC(VIDEO_BCD_1_50, UVC_VC_SUB_LEN,
+                         UVC_CLOCK_FREQUENCY, ITF_NUM_VIDEO_STRM),
+
+    /* Camera Terminal */
+    TUD_VIDEO_DESC_CAMERA_TERM(UVC_ENTITY_CAP_INPUT_TERMINAL, 0, 0,
+                               0, 0, 0, 0),
+
+    /* Output Terminal */
+    TUD_VIDEO_DESC_OUTPUT_TERM(UVC_ENTITY_CAP_OUTPUT_TERMINAL,
+                               VIDEO_TT_STREAMING, 0,
+                               UVC_ENTITY_CAP_INPUT_TERMINAL, 0),
+
+    /* -- Video Streaming interface -- */
+    TUD_VIDEO_DESC_STD_VS(ITF_NUM_VIDEO_STRM, 0, 1, STRID_UVC_STREAMING),
+
+    /* CS VS Input Header (1 format, link to output terminal) */
+    TUD_VIDEO_DESC_CS_VS_INPUT(1, UVC_VS_SUB_LEN, EPNUM_VIDEO_IN, 0,
+                               UVC_ENTITY_CAP_OUTPUT_TERMINAL, 0, 0, 0,
+                               0 /* bmaControls */),
+
+    /* Format: Uncompressed YUY2, 16 bpp */
+    TUD_VIDEO_DESC_CS_VS_FMT_UNCOMPR(
+        1, 1, TUD_VIDEO_GUID_YUY2, 16, 1, 0, 0, 0, 0),
+
+    /* Frame: 240×320, continuous interval */
+    TUD_VIDEO_DESC_CS_VS_FRM_UNCOMPR_CONT(
+        1, 0,
+        UVC_FRAME_WIDTH, UVC_FRAME_HEIGHT,
+        UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 16 * 1,         /* min bitrate */
+        UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 16 * UVC_FRAME_RATE, /* max */
+        UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 2,               /* max buf */
+        10000000 / UVC_FRAME_RATE,                            /* default interval */
+        10000000 / UVC_FRAME_RATE,                            /* min interval */
+        10000000 / 1,                                         /* max interval */
+        10000000 / UVC_FRAME_RATE),                           /* step */
+
+    /* Color matching */
+    TUD_VIDEO_DESC_CS_VS_COLOR_MATCHING(VIDEO_COLOR_PRIMARIES_BT709,
+                                        VIDEO_COLOR_XFER_CH_BT709,
+                                        VIDEO_COLOR_COEF_SMPTE170M),
+
+    /* Bulk endpoint */
+    TUD_VIDEO_DESC_EP_BULK(EPNUM_VIDEO_IN, 64, 1),
 };
 
-/* Endpoint address */
-#define EPNUM_VIDEO_IN  0x81
-
-/*--- sub-structures ---*/
-
-typedef struct TU_ATTR_PACKED {
-    tusb_desc_interface_t            itf;
-    tusb_desc_video_control_header_1itf_t header;
-    tusb_desc_video_control_camera_terminal_t camera_terminal;
-    tusb_desc_video_control_output_terminal_t output_terminal;
-} uvc_control_desc_t;
-
-typedef struct TU_ATTR_PACKED {
-    tusb_desc_interface_t                               itf;
-    tusb_desc_video_streaming_input_header_1byte_t      header;
-    tusb_desc_video_format_uncompressed_t               format;
-    tusb_desc_video_frame_uncompressed_continuous_t     frame;
-    tusb_desc_video_streaming_color_matching_t          color;
-    tusb_desc_endpoint_t                                ep;
-} uvc_streaming_desc_t;
-
-typedef struct TU_ATTR_PACKED {
-    tusb_desc_configuration_t   config;
-    tusb_desc_interface_assoc_t iad;
-    uvc_control_desc_t          video_control;
-    uvc_streaming_desc_t        video_streaming;
-} uvc_cfg_desc_t;
-
-static const uvc_cfg_desc_t desc_fs_configuration = {
-    /* ---- Configuration ---- */
-    .config = {
-        .bLength             = sizeof(tusb_desc_configuration_t),
-        .bDescriptorType     = TUSB_DESC_CONFIGURATION,
-        .wTotalLength        = sizeof(uvc_cfg_desc_t),
-        .bNumInterfaces      = ITF_NUM_TOTAL,
-        .bConfigurationValue = 1,
-        .iConfiguration      = 0,
-        .bmAttributes        = TU_BIT(7),
-        .bMaxPower           = 100 / 2,
-    },
-
-    /* ---- IAD ---- */
-    .iad = {
-        .bLength           = sizeof(tusb_desc_interface_assoc_t),
-        .bDescriptorType   = TUSB_DESC_INTERFACE_ASSOCIATION,
-        .bFirstInterface   = ITF_NUM_VIDEO_CONTROL,
-        .bInterfaceCount   = 2,
-        .bFunctionClass    = TUSB_CLASS_VIDEO,
-        .bFunctionSubClass = VIDEO_SUBCLASS_INTERFACE_COLLECTION,
-        .bFunctionProtocol = VIDEO_ITF_PROTOCOL_UNDEFINED,
-        .iFunction         = 0,
-    },
-
-    /* ==== Video Control ==== */
-    .video_control = {
-        .itf = {
-            .bLength            = sizeof(tusb_desc_interface_t),
-            .bDescriptorType    = TUSB_DESC_INTERFACE,
-            .bInterfaceNumber   = ITF_NUM_VIDEO_CONTROL,
-            .bAlternateSetting  = 0,
-            .bNumEndpoints      = 0,
-            .bInterfaceClass    = TUSB_CLASS_VIDEO,
-            .bInterfaceSubClass = VIDEO_SUBCLASS_CONTROL,
-            .bInterfaceProtocol = VIDEO_ITF_PROTOCOL_15,
-            .iInterface         = STRID_UVC_CONTROL,
-        },
-        .header = {
-            .bLength             = sizeof(tusb_desc_video_control_header_1itf_t),
-            .bDescriptorType     = TUSB_DESC_CS_INTERFACE,
-            .bDescriptorSubType  = VIDEO_CS_ITF_VC_HEADER,
-            .bcdUVC              = VIDEO_BCD_1_50,
-            .wTotalLength        = sizeof(uvc_control_desc_t) - sizeof(tusb_desc_interface_t),
-            .dwClockFrequency    = UVC_CLOCK_FREQUENCY,
-            .bInCollection       = 1,
-            .baInterfaceNr       = { ITF_NUM_VIDEO_STREAMING },
-        },
-        .camera_terminal = {
-            .bLength             = sizeof(tusb_desc_video_control_camera_terminal_t),
-            .bDescriptorType     = TUSB_DESC_CS_INTERFACE,
-            .bDescriptorSubType  = VIDEO_CS_ITF_VC_INPUT_TERMINAL,
-            .bTerminalID         = UVC_ENTITY_CAP_INPUT_TERMINAL,
-            .wTerminalType       = VIDEO_ITT_CAMERA,
-            .bAssocTerminal      = 0,
-            .iTerminal           = 0,
-            .wObjectiveFocalLengthMin = 0,
-            .wObjectiveFocalLengthMax = 0,
-            .wOcularFocalLength  = 0,
-            .bControlSize        = 3,
-            .bmControls          = {0, 0, 0},
-        },
-        .output_terminal = {
-            .bLength             = sizeof(tusb_desc_video_control_output_terminal_t),
-            .bDescriptorType     = TUSB_DESC_CS_INTERFACE,
-            .bDescriptorSubType  = VIDEO_CS_ITF_VC_OUTPUT_TERMINAL,
-            .bTerminalID         = UVC_ENTITY_CAP_OUTPUT_TERMINAL,
-            .wTerminalType       = VIDEO_TT_STREAMING,
-            .bAssocTerminal      = 0,
-            .bSourceID           = UVC_ENTITY_CAP_INPUT_TERMINAL,
-            .iTerminal           = 0,
-        },
-    },
-
-    /* ==== Video Streaming ==== */
-    .video_streaming = {
-        .itf = {
-            .bLength            = sizeof(tusb_desc_interface_t),
-            .bDescriptorType    = TUSB_DESC_INTERFACE,
-            .bInterfaceNumber   = ITF_NUM_VIDEO_STREAMING,
-            .bAlternateSetting  = 0,
-            .bNumEndpoints      = 1,  /* bulk: EP present in alt 0 */
-            .bInterfaceClass    = TUSB_CLASS_VIDEO,
-            .bInterfaceSubClass = VIDEO_SUBCLASS_STREAMING,
-            .bInterfaceProtocol = VIDEO_ITF_PROTOCOL_15,
-            .iInterface         = STRID_UVC_STREAMING,
-        },
-        .header = {
-            .bLength             = sizeof(tusb_desc_video_streaming_input_header_1byte_t),
-            .bDescriptorType     = TUSB_DESC_CS_INTERFACE,
-            .bDescriptorSubType  = VIDEO_CS_ITF_VS_INPUT_HEADER,
-            .bNumFormats         = 1,
-            .wTotalLength        = sizeof(uvc_streaming_desc_t)
-                                   - sizeof(tusb_desc_interface_t)
-                                   - sizeof(tusb_desc_endpoint_t),
-            .bEndpointAddress    = EPNUM_VIDEO_IN,
-            .bmInfo              = 0,
-            .bTerminalLink       = UVC_ENTITY_CAP_OUTPUT_TERMINAL,
-            .bStillCaptureMethod = 0,
-            .bTriggerSupport     = 0,
-            .bTriggerUsage       = 0,
-            .bControlSize        = 1,
-            .bmaControls         = {0},
-        },
-        .format = {
-            .bLength              = sizeof(tusb_desc_video_format_uncompressed_t),
-            .bDescriptorType      = TUSB_DESC_CS_INTERFACE,
-            .bDescriptorSubType   = VIDEO_CS_ITF_VS_FORMAT_UNCOMPRESSED,
-            .bFormatIndex         = 1,
-            .bNumFrameDescriptors = 1,
-            .guidFormat           = { TUD_VIDEO_GUID_YUY2 },
-            .bBitsPerPixel        = 16,
-            .bDefaultFrameIndex   = 1,
-            .bAspectRatioX        = 0,
-            .bAspectRatioY        = 0,
-            .bmInterlaceFlags     = 0,
-            .bCopyProtect         = 0,
-        },
-        .frame = {
-            .bLength              = sizeof(tusb_desc_video_frame_uncompressed_continuous_t),
-            .bDescriptorType      = TUSB_DESC_CS_INTERFACE,
-            .bDescriptorSubType   = VIDEO_CS_ITF_VS_FRAME_UNCOMPRESSED,
-            .bFrameIndex          = 1,
-            .bmCapabilities       = 0,
-            .wWidth               = UVC_FRAME_WIDTH,
-            .wHeight              = UVC_FRAME_HEIGHT,
-            .dwMinBitRate         = UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 16 * 1,
-            .dwMaxBitRate         = UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 16 * UVC_FRAME_RATE,
-            .dwMaxVideoFrameBufferSize = UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 16 / 8,
-            .dwDefaultFrameInterval    = 10000000 / UVC_FRAME_RATE,
-            .bFrameIntervalType  = 0,  /* continuous */
-            .dwFrameInterval     = {
-                10000000 / UVC_FRAME_RATE,                   /* min  */
-                10000000 / 1,                                /* max (1 FPS) */
-                10000000 / UVC_FRAME_RATE,                   /* step */
-            },
-        },
-        .color = {
-            .bLength              = sizeof(tusb_desc_video_streaming_color_matching_t),
-            .bDescriptorType      = TUSB_DESC_CS_INTERFACE,
-            .bDescriptorSubType   = VIDEO_CS_ITF_VS_COLORFORMAT,
-            .bColorPrimaries      = VIDEO_COLOR_PRIMARIES_BT709,
-            .bTransferCharacteristics = VIDEO_COLOR_XFER_CH_BT709,
-            .bMatrixCoefficients  = VIDEO_COLOR_COEF_SMPTE170M,
-        },
-        .ep = {
-            .bLength          = sizeof(tusb_desc_endpoint_t),
-            .bDescriptorType  = TUSB_DESC_ENDPOINT,
-            .bEndpointAddress = EPNUM_VIDEO_IN,
-            .bmAttributes     = { .xfer = TUSB_XFER_BULK },
-            .wMaxPacketSize   = 64,   /* FS bulk max */
-            .bInterval        = 1,
-        },
-    },
-};
+/* Sanity check */
+TU_VERIFY_STATIC(sizeof(desc_fs_configuration) == CONFIG_TOTAL_LEN,
+                 "Configuration descriptor size mismatch");
 
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
     (void)index;
-    return (uint8_t const *)&desc_fs_configuration;
+    return desc_fs_configuration;
 }
 
 /*----------------------------------------------------------------
