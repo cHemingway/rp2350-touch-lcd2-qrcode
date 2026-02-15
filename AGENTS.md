@@ -1,9 +1,9 @@
 # RP2350 Touch LCD2 – Copilot Instructions
 
 ## Build & Flash
-- Target board is [Waveshare RP2350-Touch-LCD-2](https://www.waveshare.com/wiki/RP2350-Touch-LCD-2) running Pico2 via Pico SDK 2.0 (see [CMakeLists.txt](CMakeLists.txt)); `pico_enable_stdio_usb(main 1)` keeps USB CDC logs alive even when streaming image data.
-- Preferred workflow: `cmake -B build -S . -DPICO_BOARD=pico2 -DOUTPUT_IMAGE=0` followed by `ninja -C build`; VS Code task "Compile Project" wraps the same ninja command and "Run Project" loads the UF2 with picotool.
-- Flip debug features by adding CMake cache flags (`-DOUTPUT_IMAGE=1`, `-DOUTPUT_IMAGE_TYPE=0|1`) during configure instead of editing [main.c](main.c).
+- Target board is [Waveshare RP2350-Touch-LCD-2](https://www.waveshare.com/wiki/RP2350-Touch-LCD-2) running Pico2 via Pico SDK 2.0 (see [CMakeLists.txt](CMakeLists.txt)).
+- Preferred workflow: `cmake -B build -S . -DPICO_BOARD=pico2` followed by `ninja -C build`; VS Code task "Compile Project" wraps the same ninja command and "Run Project" loads the UF2 with picotool.
+- Enable UVC camera debug mode with `-DOUTPUT_IMAGE=ON` at configure time (see Debugging section below).
 - Libraries under [lib](lib) are standalone CMake targets; touching their headers forces broader rebuilds, so confine app-specific logic to [main.c](main.c) when possible.
 
 ## Runtime Architecture
@@ -26,10 +26,10 @@
 - Payload display truncates to 19 chars (`sprintf(buf, "%19s", data.payload)`), so update the UI string or font metrics in [lib/Fonts](lib/Fonts) if longer text is needed.
 
 ## Debugging & Telemetry
-- Enable `OUTPUT_IMAGE=1` to stream either the grayscale quirc buffer (`OUTPUT_IMAGE_TYPE=0`) or RGB565 camera buffer (`OUTPUT_IMAGE_TYPE=1`) with the `QUIRC_IMG` header, then run `uv run capture_image.py /dev/tty.usbmodem*` to save BMPs.
-- [capture_image.py](capture_image.py) lists serial ports, decodes the header, and can loop with `--continuous`; dependencies are declared inline so `uv run` installs Pillow/PySerial automatically.
+- Enable `-DOUTPUT_IMAGE=ON` to build as a USB Video Class (UVC) camera device. The board appears as "RP2350 Touch LCD Camera" and streams YUY2 240×320 over bulk USB. Capture with `ffmpeg -f avfoundation -i "UVC Control" -frames:v 1 -update 1 capture.bmp` (macOS) or any UVC-capable viewer.
+- UVC mode disables USB CDC stdio (printf goes to UART only). The descriptors and TinyUSB config live in [usb/](usb/); the RGB565→YUY2 conversion and frame submission happen in [main.c](main.c) via `rgb565_to_yuy2_inplace()` and `tud_video_n_frame_xfer()`.
+- After flashing a UVC build, picotool cannot reach the device (no CDC). Hold BOOT to re-enter BOOTSEL for re-flashing, or rebuild without `-DOUTPUT_IMAGE` to restore normal USB CDC mode.
 - GPIO28/29 are reserved for analyzer-friendly toggles via `debug_gpio_*()` in [main.c](main.c); avoid reusing them unless you also drop the debug hooks.
-- When `OUTPUT_IMAGE=1`, `printf`/`fprintf`/`perror` are compiled out in [main.c](main.c) so raw frame dumps aren’t corrupted by log text.
 
 ## Contribution Tips
 - Follow the existing separation: camera-specific work in [lib/CAM](lib/CAM), display primitives in [lib/GUI](lib/GUI), and power/config tweaks in [lib/Config](lib/Config); keep [main.c](main.c) focused on orchestration.

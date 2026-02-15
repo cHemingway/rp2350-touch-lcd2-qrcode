@@ -48,8 +48,27 @@ ${DIR_quirc_SRCS}
 
 pico_generate_pio_header(main ${CMAKE_CURRENT_LIST_DIR}/lib/CAM/picampinos.pio OUTPUT_DIR ${CMAKE_CURRENT_LIST_DIR}/lib/CAM)
 
-# enable usb output, disable uart output
-pico_enable_stdio_usb(main 1)
+# --- OUTPUT_IMAGE: UVC camera mode vs normal CDC stdio ---
+option(OUTPUT_IMAGE "Stream camera as USB Video Class device" OFF)
+
+if(OUTPUT_IMAGE)
+    # UVC mode: disable USB stdio, use UART for printf, add UVC sources
+    pico_enable_stdio_usb(main 0)
+    target_compile_definitions(main PRIVATE OUTPUT_IMAGE=1)
+    target_sources(main PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/usb/usb_descriptors.c
+    )
+    # Our tusb_config.h must be found BEFORE the SDK's default
+    target_include_directories(main BEFORE PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/usb
+    )
+    target_link_libraries(main tinyusb_device tinyusb_board)
+else()
+    # Normal mode: USB CDC for printf
+    pico_enable_stdio_usb(main 1)
+    target_compile_definitions(main PRIVATE OUTPUT_IMAGE=0)
+endif()
+
 pico_enable_stdio_uart(main 1)
 
 # create map/bin/hex/uf2 file etc.
