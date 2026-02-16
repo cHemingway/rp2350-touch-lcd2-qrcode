@@ -88,7 +88,10 @@ void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer, bool msb_first) {
  * UVC helpers
  *----------------------------------------------------------------*/
 static volatile bool uvc_tx_busy = false;
+static bool          uvc_stalled = false;  /* xfer failed — host likely gone */
 static unsigned      uvc_interval_ms = 1000 / UVC_FRAME_RATE;
+static absolute_time_t uvc_tx_start;  /* when the current transfer began */
+#define UVC_TX_TIMEOUT_MS  500         /* force-clear busy flag after this */
 
 /* Convert RGB565 (MSB-first) to YUY2 in-place.
  * Both formats are 16 bpp so no size change.
@@ -142,6 +145,7 @@ int tud_video_commit_cb(uint_fast8_t ctl_idx, uint_fast8_t stm_idx,
     (void)ctl_idx; (void)stm_idx;
     uvc_interval_ms = parameters->dwFrameInterval / 10000;
     if (uvc_interval_ms == 0) uvc_interval_ms = 1;
+    uvc_stalled = false;  /* new host session — resume streaming */
     return VIDEO_ERROR_NONE;
 }
 
@@ -208,6 +212,23 @@ int main(void)
 
         if (buffer_ready)
         {
+            /* Paint.Image is the UVC transfer source buffer.
+             * If TinyUSB is still sending the previous frame over USB
+             * (in 64-byte bulk packets), we must NOT overwrite it.
+             * For bulk endpoints the xfer_complete callback may never fire
+             * if the host stops polling (e.g. ffmpeg exits mid-frame),
+             * so we also apply a timeout to avoid a permanent stall. */
+            if (uvc_tx_busy) {
+                int64_t elapsed = absolute_time_diff_us(uvc_tx_start,
+                                                       get_absolute_time());
+                if (elapsed > (int64_t)UVC_TX_TIMEOUT_MS * 1000) {
+                    uvc_tx_busy = false;  /* transfer stalled — force clear */
+                } else {
+                    buffer_ready = false;
+                    continue;  /* transfer still in progress — drop frame */
+                }
+            }
+
             debug_gpio_set(true, true);
             buffer_ready = false;  // Reset the flag
 
@@ -284,15 +305,15 @@ int main(void)
              * Convert Paint.Image to YUY2 in-place — this is safe because
              * LCD_2IN_Display() has already sent the RGB565 data, and the
              * next Paint_DrawImage() will overwrite it with fresh cam_ptr. */
-            if (tud_video_n_streaming(0, 0) && !uvc_tx_busy) {
+            if (tud_video_n_streaming(0, 0) && !uvc_tx_busy && !uvc_stalled) {
                 rgb565_to_yuy2_inplace(Paint.Image, CAM_WIDTH, CAM_HEIGHT);
-                uvc_tx_busy = true;
-                tud_video_n_frame_xfer(0, 0, (void *)Paint.Image,
-                                       UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 2);
-            } else if (!tud_video_n_streaming(0, 0)) {
-                /* Host stopped streaming — clear busy flag so we don't
-                 * wait forever for a callback that will never come. */
-                uvc_tx_busy = false;
+                if (tud_video_n_frame_xfer(0, 0, (void *)Paint.Image,
+                                           UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 2)) {
+                    uvc_tx_busy = true;
+                    uvc_tx_start = get_absolute_time();
+                } else {
+                    uvc_stalled = true;  /* endpoint stalled — stop trying */
+                }
             }
 
             debug_gpio_set(false, false);
