@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
-"""test_uvc_capture.py – Automated UVC capture & validation tests.
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "pyserial",
+# ]
+# ///
+"""test_uvc_capture.py – Automated UVC capture & validation tests (unittest).
 
 Requires:
-  - Device flashed and enumerated as "UVC Control" (or override with --device)
+  - Device flashed and enumerated as "UVC Control" (or override with UVC_DEVICE)
   - ffmpeg in PATH with avfoundation support (macOS) or v4l2 (Linux)
-  - Python 3.8+
-  - pyserial (optional, for CDC tests: pip install pyserial)
+  - Python 3.10+
+  - pyserial (for CDC tests; installed automatically by `uv run`)
 
 Usage:
-    python3 tests/test_uvc_capture.py              # run all tests
-    python3 tests/test_uvc_capture.py -k reconnect # run only reconnect test
-    python3 tests/test_uvc_capture.py --runs 20    # more iterations
+    uv run tests/test_uvc_capture.py                          # run all tests
+    uv run tests/test_uvc_capture.py -k reconnect             # filter by name
+    UVC_RUNS=20 uv run tests/test_uvc_capture.py              # more iterations
+    UVC_DEVICE=/dev/video0 uv run tests/test_uvc_capture.py   # Linux device
 """
 
-import argparse
 import glob
+import multiprocessing
 import os
 import platform
 import re
 import struct
 import subprocess
-import sys
 import tempfile
 import time
+import unittest
 
 # ── Expected USB device identifiers ─────────────────────────────────
 USB_VID = 0x2E8A
@@ -31,18 +38,22 @@ USB_PRODUCT = "RP2350 Touch LCD Camera"
 USB_MANUFACTURER = "Waveshare"
 EXPECTED_NUM_INTERFACES = 5  # CDC ctrl+data, vendor reset, UVC ctrl+stream
 
-# ── Globals ──────────────────────────────────────────────────────────
+# ── Frame geometry ───────────────────────────────────────────────────
 FRAME_W = 240
 FRAME_H = 320
-EXPECTED_BMP_PIXELS = FRAME_W * FRAME_H
 
+# ── Runtime configuration (env-var overrides) ────────────────────────
+UVC_DEVICE = os.environ.get("UVC_DEVICE", "UVC Control")
+UVC_RUNS = int(os.environ.get("UVC_RUNS", "10"))
+
+
+# ── Helpers ──────────────────────────────────────────────────────────
 
 def _ffmpeg_input_args(device: str) -> list[str]:
     """Return the platform-specific ffmpeg input arguments."""
     if platform.system() == "Darwin":
         return ["-f", "avfoundation", "-framerate", "5", "-i", device]
     else:
-        # Linux v4l2 – caller should pass /dev/videoN as device
         return ["-f", "v4l2", "-framerate", "5", "-i", device]
 
 
@@ -81,17 +92,15 @@ def validate_bmp(path: str) -> tuple[bool, str]:
     if len(header) < 54:
         return False, f"file too small ({len(header)} bytes)"
 
-    magic = header[0:2]
-    if magic != b"BM":
-        return False, f"bad magic {magic!r}"
+    if header[0:2] != b"BM":
+        return False, f"bad magic {header[0:2]!r}"
 
     width = struct.unpack_from("<i", header, 18)[0]
-    height = abs(struct.unpack_from("<i", header, 22)[0])  # may be negative
+    height = abs(struct.unpack_from("<i", header, 22)[0])
     bpp = struct.unpack_from("<H", header, 28)[0]
 
     if width != FRAME_W or height != FRAME_H:
         return False, f"unexpected dimensions {width}x{height}"
-
     if bpp not in (24, 32):
         return False, f"unexpected bpp {bpp}"
 
@@ -99,7 +108,7 @@ def validate_bmp(path: str) -> tuple[bool, str]:
 
 
 def is_solid_color(path: str, threshold: int = 8) -> bool:
-    """Return True if all pixel values are within `threshold` of each other
+    """Return True if all pixel values are within *threshold* of each other
     (likely a blank/corrupt frame)."""
     try:
         with open(path, "rb") as f:
@@ -107,7 +116,6 @@ def is_solid_color(path: str, threshold: int = 8) -> bool:
     except OSError:
         return True
 
-    # BMP pixel data starts at offset stored at byte 10
     offset = struct.unpack_from("<I", data, 10)[0]
     pixels = data[offset:]
     if len(pixels) < 100:
@@ -117,24 +125,18 @@ def is_solid_color(path: str, threshold: int = 8) -> bool:
     return all(abs(b - ref) <= threshold for b in pixels[:3000])
 
 
-# ── Tests ────────────────────────────────────────────────────────────
-
 # ── USB enumeration helpers ──────────────────────────────────────────
 
 def _find_device_macos() -> dict | None:
-    """Parse system_profiler SPUSBDataType to find our device. Returns a dict
-    with keys: product, vid, pid, manufacturer, serial, or None."""
+    """Parse system_profiler SPUSBDataType for our VID/PID."""
     try:
         out = subprocess.check_output(
-            ["system_profiler", "SPUSBDataType"],
-            text=True, timeout=10,
+            ["system_profiler", "SPUSBDataType"], text=True, timeout=10,
         )
     except (subprocess.SubprocessError, FileNotFoundError):
         return None
 
-    # Walk sections looking for our VID/PID
-    blocks = re.split(r"\n(?=\s{8}\S)", out)
-    for block in blocks:
+    for block in re.split(r"\n(?=\s{8}\S)", out):
         vid_m = re.search(r"Vendor ID:\s*0x([0-9a-fA-F]+)", block)
         pid_m = re.search(r"Product ID:\s*0x([0-9a-fA-F]+)", block)
         if not vid_m or not pid_m:
@@ -173,20 +175,18 @@ def _find_device_linux() -> dict | None:
             continue
 
         def _read(name: str) -> str:
-            p = os.path.join(devdir, name)
             try:
-                return open(p).read().strip()
+                return open(os.path.join(devdir, name)).read().strip()
             except OSError:
                 return ""
 
-        num_itf = len(glob.glob(os.path.join(devdir, "*:*")))
         return {
             "product": _read("product"),
             "vid": vid,
             "pid": pid,
             "manufacturer": _read("manufacturer"),
             "serial": _read("serial"),
-            "num_interfaces": num_itf,
+            "num_interfaces": len(glob.glob(os.path.join(devdir, "*:*"))),
             "devdir": devdir,
         }
     return None
@@ -195,8 +195,7 @@ def _find_device_linux() -> dict | None:
 def _find_device() -> dict | None:
     if platform.system() == "Darwin":
         return _find_device_macos()
-    else:
-        return _find_device_linux()
+    return _find_device_linux()
 
 
 def _find_cdc_port() -> str | None:
@@ -204,343 +203,249 @@ def _find_cdc_port() -> str | None:
     if platform.system() == "Darwin":
         ports = glob.glob("/dev/cu.usbmodem*")
         return ports[0] if ports else None
-    else:
-        # Linux: look for ttyACM devices belonging to our VID/PID
-        for tty in sorted(glob.glob("/dev/ttyACM*")):
-            devname = os.path.basename(tty)
-            uevent = f"/sys/class/tty/{devname}/device/uevent"
-            try:
-                text = open(uevent).read()
-            except OSError:
-                continue
-            if f"{USB_VID:04X}" in text.upper() and f"{USB_PID:04X}" in text.upper():
-                return tty
-        # Fallback: first ttyACM
-        acms = sorted(glob.glob("/dev/ttyACM*"))
-        return acms[0] if acms else None
+
+    # Linux: look for ttyACM devices belonging to our VID/PID
+    for tty in sorted(glob.glob("/dev/ttyACM*")):
+        devname = os.path.basename(tty)
+        uevent = f"/sys/class/tty/{devname}/device/uevent"
+        try:
+            text = open(uevent).read()
+        except OSError:
+            continue
+        if f"{USB_VID:04X}" in text.upper() and f"{USB_PID:04X}" in text.upper():
+            return tty
+
+    acms = sorted(glob.glob("/dev/ttyACM*"))
+    return acms[0] if acms else None
 
 
-# ── USB enumeration & CDC tests ──────────────────────────────────────
+# ── CDC serial reader (multiprocessing) ──────────────────────────────
 
-def test_usb_enumeration(results: "Results"):
+def _cdc_read_worker(port: str, queue: multiprocessing.Queue) -> None:
+    """Worker function executed in a child process to read the CDC serial
+    port.  Results are sent back through *queue*.
+
+    Running in a separate process lets us enforce a hard timeout — on
+    macOS, ``serial.Serial()`` can block indefinitely waiting for carrier
+    detect, which would otherwise hang the entire test suite."""
+    try:
+        import serial  # noqa: F811 – imported inside worker process
+    except ImportError:
+        queue.put(("skip", "pyserial not installed (pip install pyserial)"))
+        return
+
+    try:
+        ser = serial.Serial(port, 115200, timeout=2)
+    except Exception as exc:
+        queue.put(("error", f"cannot open {port}: {exc}"))
+        return
+
+    buf = b""
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        chunk = ser.read(max(1, ser.in_waiting))
+        if chunk:
+            buf += chunk
+        if len(buf) > 64:
+            break
+        time.sleep(0.1)
+    ser.close()
+
+    text = buf.decode("ascii", errors="replace")
+    queue.put(("ok", len(buf), text[:200]))
+
+
+def _cdc_read(port: str, timeout: float = 5.0) -> tuple[str, str]:
+    """Read from the CDC serial port via a child process.
+
+    Returns ``(status, message)`` where *status* is one of
+    ``"ok"``, ``"skip"``, or ``"error"``."""
+    queue: multiprocessing.Queue = multiprocessing.Queue()
+    proc = multiprocessing.Process(target=_cdc_read_worker, args=(port, queue))
+    proc.start()
+    proc.join(timeout=timeout)
+
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=2)
+        if proc.is_alive():
+            proc.kill()
+            proc.join()
+        return "skip", (
+            f"{port} open() blocked for {timeout}s "
+            "(macOS carrier-detect quirk)"
+        )
+
+    if queue.empty():
+        return "error", "worker produced no result"
+
+    result = queue.get_nowait()
+    if result[0] == "skip":
+        return "skip", result[1]
+    if result[0] == "error":
+        return "error", result[1]
+
+    # result == ("ok", nbytes, text)
+    _, nbytes, text = result
+    if nbytes == 0:
+        return "error", f"no data received from {port} in 3 s"
+    return "ok", f"{nbytes}|{text}"
+
+
+# ── Mixin for capture temp-file management ───────────────────────────
+
+class _CaptureMixin:
+    """Shared helpers for tests that capture frames."""
+
+    device: str = UVC_DEVICE
+
+    def _capture_to_temp(self) -> str:
+        """Capture a frame to a temp BMP, returning the path.
+
+        Asserts that the capture succeeded (fails the test otherwise)."""
+        fd, path = tempfile.mkstemp(suffix=".bmp")
+        os.close(fd)
+        self.addCleanup(lambda p=path: os.unlink(p) if os.path.exists(p) else None)  # type: ignore[attr-defined]
+        ok = capture_frame(self.device, path)
+        self.assertTrue(ok, "ffmpeg capture failed or timed out")  # type: ignore[attr-defined]
+        return path
+
+    def _assert_valid_bmp(self, path: str) -> None:
+        ok, reason = validate_bmp(path)
+        self.assertTrue(ok, reason)  # type: ignore[attr-defined]
+
+    def _assert_not_solid(self, path: str) -> None:
+        self.assertFalse(is_solid_color(path), "frame is solid colour (corrupt)")  # type: ignore[attr-defined]
+
+
+# ── Test cases ───────────────────────────────────────────────────────
+
+class TestUSBEnumeration(unittest.TestCase):
     """Verify the device enumerates with the correct VID, PID, product
     string, and manufacturer."""
-    name = "usb_enumeration"
-    info = _find_device()
-    if info is None:
-        results.fail(name, f"device VID={USB_VID:#06x} PID={USB_PID:#06x} not found")
-        return
 
-    errors = []
-    if info["vid"] != USB_VID:
-        errors.append(f"VID={info['vid']:#06x} expected {USB_VID:#06x}")
-    if info["pid"] != USB_PID:
-        errors.append(f"PID={info['pid']:#06x} expected {USB_PID:#06x}")
-    if USB_PRODUCT not in info.get("product", ""):
-        errors.append(f"product={info.get('product')!r} expected to contain {USB_PRODUCT!r}")
-    if USB_MANUFACTURER not in info.get("manufacturer", ""):
-        errors.append(f"manufacturer={info.get('manufacturer')!r}")
-
-    if errors:
-        results.fail(name, "; ".join(errors))
-    else:
-        results.ok(name)
-
-
-def test_usb_interfaces_linux(results: "Results"):
-    """(Linux only) Verify the expected number of USB interfaces."""
-    name = "usb_interfaces"
-    if platform.system() != "Linux":
-        results.skip(name, "Linux-only (uses sysfs)")
-        return
-
-    info = _find_device_linux()
-    if info is None:
-        results.fail(name, "device not found")
-        return
-
-    num = info.get("num_interfaces", 0)
-    if num != EXPECTED_NUM_INTERFACES:
-        results.fail(name, f"found {num} interfaces, expected {EXPECTED_NUM_INTERFACES}")
-    else:
-        results.ok(name)
-
-
-def _cdc_read_subprocess(port: str, timeout: float = 5.0) -> tuple[bool, str]:
-    """Read from the CDC serial port using a subprocess so we can enforce a
-    hard timeout.  On macOS, open() on /dev/cu.usbmodem* can block
-    indefinitely waiting for carrier detect, which would hang the whole
-    test suite.  Returns (ok, message)."""
-    helper = (
-        "import sys, time\n"
-        "try:\n"
-        "    import serial\n"
-        "except ImportError:\n"
-        "    print('NO_PYSERIAL'); sys.exit(0)\n"
-        "port = sys.argv[1]\n"
-        "try:\n"
-        "    ser = serial.Serial(port, 115200, timeout=2)\n"
-        "except Exception as e:\n"
-        "    print(f'OPEN_ERR:{e}'); sys.exit(0)\n"
-        "buf = b''\n"
-        "deadline = time.monotonic() + 3.0\n"
-        "while time.monotonic() < deadline:\n"
-        "    chunk = ser.read(max(1, ser.in_waiting))\n"
-        "    if chunk:\n"
-        "        buf += chunk\n"
-        "    if len(buf) > 64:\n"
-        "        break\n"
-        "    time.sleep(0.1)\n"
-        "ser.close()\n"
-        "text = buf.decode('ascii', errors='replace')\n"
-        "print(f'DATA:{len(buf)}:{text[:200]}')\n"
-    )
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", helper, port],
-            capture_output=True, text=True, timeout=timeout,
+    def test_usb_enumeration(self):
+        info = _find_device()
+        self.assertIsNotNone(
+            info,
+            f"device VID={USB_VID:#06x} PID={USB_PID:#06x} not found",
         )
-        output = proc.stdout.strip()
-    except subprocess.TimeoutExpired:
-        return False, f"subprocess timed out ({timeout}s) – open() likely blocked (macOS carrier-detect)"
+        assert info is not None  # narrow type for mypy
 
-    if not output:
-        return False, "subprocess produced no output"
-    if output == "NO_PYSERIAL":
-        return False, "SKIP:pyserial not installed (pip install pyserial)"
-    if output.startswith("OPEN_ERR:"):
-        return False, f"cannot open {port}: {output[9:]}"
-    if output.startswith("DATA:"):
-        parts = output.split(":", 2)
-        nbytes = int(parts[1])
-        text = parts[2] if len(parts) > 2 else ""
-        if nbytes == 0:
-            return False, f"no data received from {port} in 3 s"
-        return True, f"{nbytes}|{text}"
+        self.assertEqual(info["vid"], USB_VID, "VID mismatch")
+        self.assertEqual(info["pid"], USB_PID, "PID mismatch")
+        self.assertIn(
+            USB_PRODUCT,
+            info.get("product", ""),
+            f"product string {info.get('product')!r} missing {USB_PRODUCT!r}",
+        )
+        self.assertIn(
+            USB_MANUFACTURER,
+            info.get("manufacturer", ""),
+            f"manufacturer {info.get('manufacturer')!r} missing {USB_MANUFACTURER!r}",
+        )
 
-    return False, f"unexpected output: {output[:100]}"
-
-
-def test_cdc_serial(results: "Results"):
-    """Open the CDC serial port and verify we can read firmware log output
-    (e.g. FPS lines from the main loop).
-
-    On macOS, serial.Serial() can block indefinitely because the IOKit
-    driver waits for carrier detect (DCD).  We run the read in a
-    subprocess with a hard timeout so the test suite never hangs."""
-    name = "cdc_serial"
-
-    port = _find_cdc_port()
-    if port is None:
-        results.fail(name, "no CDC serial port found")
-        return
-
-    ok, message = _cdc_read_subprocess(port)
-
-    if message.startswith("SKIP:"):
-        results.skip(name, message[5:])
-        return
-
-    if not ok:
-        # On macOS, carrier-detect blocking is expected; don't fail hard
-        if "carrier-detect" in message or "timed out" in message:
-            results.skip(name, f"{port} exists but open() blocks (macOS carrier-detect quirk)")
-        else:
-            results.fail(name, message)
-        return
-
-    # We got data – check for firmware keywords
-    nbytes_str, text = message.split("|", 1)
-    nbytes = int(nbytes_str)
-    keywords = ["fps", "Processing", "camera_to_quirc", "Capture Time",
-                "QR", "Detected", "allocated"]
-    found = [kw for kw in keywords if kw.lower() in text.lower()]
-    if found:
-        results.ok(f"{name} (got {nbytes} bytes, matched: {', '.join(found)})")
-    else:
-        # Still pass if we got data — firmware output may vary
-        results.ok(f"{name} (got {nbytes} bytes, no keyword match but data received)")
+    @unittest.skipUnless(platform.system() == "Linux", "Linux-only (uses sysfs)")
+    def test_usb_interfaces(self):
+        """Verify the expected number of USB interfaces."""
+        info = _find_device_linux()
+        self.assertIsNotNone(info, "device not found")
+        assert info is not None
+        self.assertEqual(
+            info.get("num_interfaces", 0),
+            EXPECTED_NUM_INTERFACES,
+            f"expected {EXPECTED_NUM_INTERFACES} interfaces",
+        )
 
 
-class Results:
-    def __init__(self):
-        self.passed = 0
-        self.failed = 0
-        self.skipped = 0
+class TestCDCSerial(unittest.TestCase):
+    """Open the CDC serial port and verify firmware log output.
 
-    def ok(self, name: str):
-        print(f"  PASS  {name}")
-        self.passed += 1
+    On macOS, ``serial.Serial()`` can block indefinitely because the
+    IOKit driver waits for carrier detect (DCD).  The read runs in a
+    child process with a hard timeout so the test suite never hangs."""
 
-    def fail(self, name: str, reason: str = ""):
-        msg = f"  FAIL  {name}"
-        if reason:
-            msg += f" – {reason}"
-        print(msg)
-        self.failed += 1
+    KEYWORDS = [
+        "fps", "Processing", "camera_to_quirc", "Capture Time",
+        "QR", "Detected", "allocated",
+    ]
 
-    def skip(self, name: str, reason: str = ""):
-        msg = f"  SKIP  {name}"
-        if reason:
-            msg += f" – {reason}"
-        print(msg)
-        self.skipped += 1
+    def test_cdc_serial(self):
+        port = _find_cdc_port()
+        self.assertIsNotNone(port, "no CDC serial port found")
+        assert port is not None
+
+        status, message = _cdc_read(port)
+
+        if status == "skip":
+            self.skipTest(message)
+
+        self.assertNotEqual(status, "error", message)
+
+        # Parse "nbytes|text"
+        nbytes_str, text = message.split("|", 1)
+        nbytes = int(nbytes_str)
+        self.assertGreater(nbytes, 0, f"no data from {port}")
+
+        # Check for firmware keywords (informational, always passes if
+        # data was received)
+        found = [kw for kw in self.KEYWORDS if kw.lower() in text.lower()]
+        if found:
+            # Attach info for verbose output
+            print(f"    CDC: {nbytes} bytes, matched: {', '.join(found)}")
 
 
-def test_single_capture(device: str, results: Results):
+class TestSingleCapture(unittest.TestCase, _CaptureMixin):
     """Capture one frame and validate the BMP."""
-    name = "single_capture"
-    with tempfile.NamedTemporaryFile(suffix=".bmp", delete=False) as f:
-        path = f.name
-    try:
-        if not capture_frame(device, path):
-            results.fail(name, "ffmpeg failed or timed out")
-            return
-        ok, reason = validate_bmp(path)
-        if not ok:
-            results.fail(name, reason)
-            return
-        if is_solid_color(path):
-            results.fail(name, "frame appears blank/solid")
-            return
-        results.ok(name)
-    finally:
-        if os.path.exists(path):
-            os.unlink(path)
+
+    device = UVC_DEVICE
+
+    def test_single_capture(self):
+        path = self._capture_to_temp()
+        self._assert_valid_bmp(path)
+        self._assert_not_solid(path)
 
 
-def test_reconnect(device: str, runs: int, results: Results):
-    """Capture N frames in sequence, verifying each one works without
-    requiring a power cycle."""
-    name_base = "reconnect"
-    failures = 0
-    for i in range(1, runs + 1):
-        tag = f"{name_base}[{i}/{runs}]"
-        with tempfile.NamedTemporaryFile(suffix=".bmp", delete=False) as f:
-            path = f.name
-        try:
-            if not capture_frame(device, path):
-                results.fail(tag, "capture failed or timed out")
-                failures += 1
-                continue
-            ok, reason = validate_bmp(path)
-            if not ok:
-                results.fail(tag, reason)
-                failures += 1
-                continue
-            results.ok(tag)
-        finally:
-            if os.path.exists(path):
-                os.unlink(path)
-        time.sleep(0.3)
+class TestReconnect(unittest.TestCase, _CaptureMixin):
+    """Capture N frames in sequence, verifying each works without a
+    power cycle.  Tests the endpoint-state recovery path."""
 
-    # Summary sub-test
-    if failures == 0:
-        results.ok(f"{name_base}_summary ({runs}/{runs} passed)")
-    else:
-        results.fail(
-            f"{name_base}_summary",
-            f"{failures}/{runs} captures failed",
-        )
+    device = UVC_DEVICE
+
+    def test_reconnect(self):
+        runs = UVC_RUNS
+        for i in range(1, runs + 1):
+            with self.subTest(iteration=i, total=runs):
+                path = self._capture_to_temp()
+                self._assert_valid_bmp(path)
+            time.sleep(0.3)
 
 
-def test_rapid_reconnect(device: str, results: Results):
+class TestRapidReconnect(unittest.TestCase, _CaptureMixin):
     """Fire 5 captures with zero delay between them."""
-    name_base = "rapid_reconnect"
-    failures = 0
-    rapid_runs = 5
-    for i in range(1, rapid_runs + 1):
-        tag = f"{name_base}[{i}/{rapid_runs}]"
-        with tempfile.NamedTemporaryFile(suffix=".bmp", delete=False) as f:
-            path = f.name
-        try:
-            if not capture_frame(device, path):
-                results.fail(tag, "capture failed")
-                failures += 1
-                continue
-            ok, reason = validate_bmp(path)
-            if not ok:
-                results.fail(tag, reason)
-                failures += 1
-                continue
-            results.ok(tag)
-        finally:
-            if os.path.exists(path):
-                os.unlink(path)
-        # No sleep — stress the reconnect path
 
-    if failures == 0:
-        results.ok(f"{name_base}_summary ({rapid_runs}/{rapid_runs} passed)")
-    else:
-        results.fail(
-            f"{name_base}_summary",
-            f"{failures}/{rapid_runs} captures failed",
-        )
+    device = UVC_DEVICE
+    RAPID_RUNS = 5
+
+    def test_rapid_reconnect(self):
+        for i in range(1, self.RAPID_RUNS + 1):
+            with self.subTest(iteration=i, total=self.RAPID_RUNS):
+                path = self._capture_to_temp()
+                self._assert_valid_bmp(path)
+            # No sleep — stress the reconnect path
 
 
-def test_frame_not_corrupt(device: str, results: Results):
+class TestFrameNotCorrupt(unittest.TestCase, _CaptureMixin):
     """Capture a frame and verify it isn't a solid-colour blank."""
-    name = "frame_not_corrupt"
-    with tempfile.NamedTemporaryFile(suffix=".bmp", delete=False) as f:
-        path = f.name
-    try:
-        if not capture_frame(device, path):
-            results.fail(name, "capture failed")
-            return
-        if is_solid_color(path):
-            results.fail(name, "frame is solid colour (corrupt)")
-            return
-        results.ok(name)
-    finally:
-        if os.path.exists(path):
-            os.unlink(path)
+
+    device = UVC_DEVICE
+
+    def test_frame_not_corrupt(self):
+        path = self._capture_to_temp()
+        self._assert_not_solid(path)
 
 
-# ── Main ─────────────────────────────────────────────────────────────
-def main():
-    parser = argparse.ArgumentParser(description="UVC capture tests")
-    parser.add_argument(
-        "--device", default="UVC Control",
-        help="avfoundation device name or /dev/videoN (default: 'UVC Control')",
-    )
-    parser.add_argument(
-        "--runs", type=int, default=10,
-        help="Number of reconnect iterations (default: 10)",
-    )
-    parser.add_argument(
-        "-k", "--filter", default=None,
-        help="Run only tests whose name contains this substring",
-    )
-    args = parser.parse_args()
-
-    all_tests = {
-        "usb_enumeration": lambda r: test_usb_enumeration(r),
-        "usb_interfaces":  lambda r: test_usb_interfaces_linux(r),
-        "cdc_serial":      lambda r: test_cdc_serial(r),
-        "single_capture":  lambda r: test_single_capture(args.device, r),
-        "reconnect":       lambda r: test_reconnect(args.device, args.runs, r),
-        "rapid_reconnect": lambda r: test_rapid_reconnect(args.device, r),
-        "frame_not_corrupt": lambda r: test_frame_not_corrupt(args.device, r),
-    }
-
-    results = Results()
-    print(f"=== UVC capture tests (device=\"{args.device}\") ===\n")
-
-    for name, fn in all_tests.items():
-        if args.filter and args.filter not in name:
-            results.skip(name, "filtered out")
-            continue
-        fn(results)
-        print()
-
-    print("─" * 50)
-    print(
-        f"Total: {results.passed} passed, {results.failed} failed, "
-        f"{results.skipped} skipped"
-    )
-
-    sys.exit(1 if results.failed else 0)
-
+# ── Entry point ──────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    main()
+    unittest.main(verbosity=2)

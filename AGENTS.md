@@ -34,16 +34,16 @@
 
 ## Testing
 - Hardware-in-the-loop UVC tests live in [tests/](tests/); they require the device to be flashed and enumerated before running.
-- **Test suite (Python 3.8+):** `python3 tests/test_uvc_capture.py [--runs N] [--device NAME] [-k FILTER]` — runs seven tests:
-  - `usb_enumeration` — verifies VID/PID, product string, and manufacturer via `system_profiler` (macOS) or sysfs (Linux).
-  - `usb_interfaces` — (Linux only) checks the device exposes exactly 5 USB interfaces.
-  - `cdc_serial` — opens the CDC serial port and reads firmware log output (requires `pyserial`).
-  - `single_capture` — one capture + BMP header validation.
-  - `reconnect` — N sequential captures checking reconnection reliability.
-  - `rapid_reconnect` — 5 back-to-back captures with no inter-run delay.
-  - `frame_not_corrupt` — verifies the captured frame isn't solid-colour garbage.
-- Use `-k <substring>` to run a subset, e.g. `python3 tests/test_uvc_capture.py -k reconnect`.
-- On Linux, pass `--device /dev/videoN` instead of the default avfoundation name.
+- **Test suite (Python 3.10+, unittest):** `uv run tests/test_uvc_capture.py` — dependencies (`pyserial`) are declared inline via PEP 723 and installed automatically by `uv run`. Seven tests across six `TestCase` classes:
+  - `TestUSBEnumeration.test_usb_enumeration` — verifies VID/PID, product string, and manufacturer via `system_profiler` (macOS) or sysfs (Linux).
+  - `TestUSBEnumeration.test_usb_interfaces` — (Linux only) checks the device exposes exactly 5 USB interfaces.
+  - `TestCDCSerial.test_cdc_serial` — opens the CDC serial port and reads firmware log output (uses `multiprocessing` for timeout safety on macOS).
+  - `TestSingleCapture.test_single_capture` — one capture + BMP header validation.
+  - `TestReconnect.test_reconnect` — N sequential captures (with `subTest`) checking reconnection reliability.
+  - `TestRapidReconnect.test_rapid_reconnect` — 5 back-to-back captures with no inter-run delay.
+  - `TestFrameNotCorrupt.test_frame_not_corrupt` — verifies the captured frame isn't solid-colour garbage.
+- Use `-k <substring>` to run a subset, e.g. `uv run tests/test_uvc_capture.py -k reconnect`.
+- Configure via environment variables: `UVC_DEVICE` (default `"UVC Control"`, use `/dev/videoN` on Linux), `UVC_RUNS` (default `10`).
 - These tests exercise the endpoint-state recovery path (see `usbd_edpt_clear_stall` / `usbd_edpt_release` in [main.c](main.c)) that prevents stale TinyUSB busy flags from blocking reconnection.
 
 ## Contribution Tips
