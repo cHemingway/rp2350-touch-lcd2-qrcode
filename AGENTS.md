@@ -32,6 +32,20 @@
 - The RGB565→YUY2 conversion and frame submission happen in [main.c](main.c) via `rgb565_to_yuy2_inplace()` and `tud_video_n_frame_xfer()`.
 - GPIO28/29 are reserved for analyzer-friendly toggles via `debug_gpio_*()` in [main.c](main.c); avoid reusing them unless you also drop the debug hooks.
 
+## Testing
+- Hardware-in-the-loop UVC tests live in [tests/](tests/); they require the device to be flashed and enumerated before running.
+- **Test suite (Python 3.8+):** `python3 tests/test_uvc_capture.py [--runs N] [--device NAME] [-k FILTER]` — runs seven tests:
+  - `usb_enumeration` — verifies VID/PID, product string, and manufacturer via `system_profiler` (macOS) or sysfs (Linux).
+  - `usb_interfaces` — (Linux only) checks the device exposes exactly 5 USB interfaces.
+  - `cdc_serial` — opens the CDC serial port and reads firmware log output (requires `pyserial`).
+  - `single_capture` — one capture + BMP header validation.
+  - `reconnect` — N sequential captures checking reconnection reliability.
+  - `rapid_reconnect` — 5 back-to-back captures with no inter-run delay.
+  - `frame_not_corrupt` — verifies the captured frame isn't solid-colour garbage.
+- Use `-k <substring>` to run a subset, e.g. `python3 tests/test_uvc_capture.py -k reconnect`.
+- On Linux, pass `--device /dev/videoN` instead of the default avfoundation name.
+- These tests exercise the endpoint-state recovery path (see `usbd_edpt_clear_stall` / `usbd_edpt_release` in [main.c](main.c)) that prevents stale TinyUSB busy flags from blocking reconnection.
+
 ## Contribution Tips
 - Follow the existing separation: camera-specific work in [lib/CAM](lib/CAM), display primitives in [lib/GUI](lib/GUI), and power/config tweaks in [lib/Config](lib/Config); keep [main.c](main.c) focused on orchestration.
 - Any new PIO program must be registered with `pico_generate_pio_header()` inside [CMakeLists.txt](CMakeLists.txt) so the header lands next to the `.pio` file.
