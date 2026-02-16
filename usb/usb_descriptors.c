@@ -87,7 +87,7 @@ enum {
 #define EPNUM_CDC_NOTIF   0x81
 #define EPNUM_CDC_OUT     0x02
 #define EPNUM_CDC_IN      0x82
-#define EPNUM_VIDEO_IN    0x83
+/* EPNUM_VIDEO_IN is defined in usb_descriptors.h */
 
 /* CDC notification EP packet size */
 #define CDC_NOTIF_SIZE    8

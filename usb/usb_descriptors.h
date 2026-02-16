@@ -8,6 +8,9 @@
 #ifndef _USB_DESCRIPTORS_H_
 #define _USB_DESCRIPTORS_H_
 
+/* Endpoint address for UVC bulk-IN streaming */
+#define EPNUM_VIDEO_IN    0x83
+
 /* Frame geometry – must match CAM_WIDTH / CAM_HEIGHT in main.c */
 #define UVC_FRAME_WIDTH   240
 #define UVC_FRAME_HEIGHT  320

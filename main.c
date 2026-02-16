@@ -11,6 +11,7 @@
 #include "quirc.h"
 
 #include "tusb.h"
+#include "device/usbd_pvt.h"   /* usbd_edpt_clear_stall / release */
 #include "usb_descriptors.h"
 
 #define CAM_HEIGHT 320
@@ -88,10 +89,11 @@ void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer, bool msb_first) {
  * UVC helpers
  *----------------------------------------------------------------*/
 static volatile bool uvc_tx_busy = false;
-static bool          uvc_stalled = false;  /* xfer failed — host likely gone */
 static unsigned      uvc_interval_ms = 1000 / UVC_FRAME_RATE;
 static absolute_time_t uvc_tx_start;  /* when the current transfer began */
-#define UVC_TX_TIMEOUT_MS  500         /* force-clear busy flag after this */
+#define UVC_TX_TIMEOUT_MS   500   /* force-clear busy flag after this  */
+static int  uvc_xfer_fails = 0;
+#define UVC_MAX_XFER_FAILS  5     /* stop converting after N consecutive fails */
 
 /* Convert RGB565 (MSB-first) to YUY2 in-place.
  * Both formats are 16 bpp so no size change.
@@ -145,9 +147,27 @@ int tud_video_commit_cb(uint_fast8_t ctl_idx, uint_fast8_t stm_idx,
     (void)ctl_idx; (void)stm_idx;
     uvc_interval_ms = parameters->dwFrameInterval / 10000;
     if (uvc_interval_ms == 0) uvc_interval_ms = 1;
-    uvc_stalled = false;  /* new host session — resume streaming */
+    uvc_xfer_fails = 0;  /* new host session — allow retries */
+    uvc_tx_busy = false;
     return VIDEO_ERROR_NONE;
 }
+
+/* Clear our UVC flags when the USB bus resets or the device is unplugged so
+ * the next enumeration starts from a known-good state. */
+void tud_umount_cb(void)
+{
+    uvc_tx_busy    = false;
+    uvc_xfer_fails = 0;
+}
+
+void tud_suspend_cb(bool remote_wakeup_en)
+{
+    (void)remote_wakeup_en;
+    uvc_tx_busy    = false;
+    uvc_xfer_fails = 0;
+}
+
+void tud_resume_cb(void) { /* nothing needed */ }
 
 int main(void)
 {
@@ -223,6 +243,11 @@ int main(void)
                                                        get_absolute_time());
                 if (elapsed > (int64_t)UVC_TX_TIMEOUT_MS * 1000) {
                     uvc_tx_busy = false;  /* transfer stalled — force clear */
+                    /* Also reset TinyUSB's internal endpoint busy/claimed
+                     * flags so a future usbd_edpt_claim() can succeed when
+                     * the host reconnects and sends a new COMMIT. */
+                    usbd_edpt_clear_stall(0, EPNUM_VIDEO_IN);
+                    usbd_edpt_release(0, EPNUM_VIDEO_IN);
                 } else {
                     buffer_ready = false;
                     continue;  /* transfer still in progress — drop frame */
@@ -305,14 +330,16 @@ int main(void)
              * Convert Paint.Image to YUY2 in-place — this is safe because
              * LCD_2IN_Display() has already sent the RGB565 data, and the
              * next Paint_DrawImage() will overwrite it with fresh cam_ptr. */
-            if (tud_video_n_streaming(0, 0) && !uvc_tx_busy && !uvc_stalled) {
+            if (tud_video_n_streaming(0, 0) && !uvc_tx_busy
+                && uvc_xfer_fails < UVC_MAX_XFER_FAILS) {
                 rgb565_to_yuy2_inplace(Paint.Image, CAM_WIDTH, CAM_HEIGHT);
                 if (tud_video_n_frame_xfer(0, 0, (void *)Paint.Image,
                                            UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 2)) {
                     uvc_tx_busy = true;
                     uvc_tx_start = get_absolute_time();
+                    uvc_xfer_fails = 0;
                 } else {
-                    uvc_stalled = true;  /* endpoint stalled — stop trying */
+                    uvc_xfer_fails++;
                 }
             }
 
