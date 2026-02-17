@@ -66,6 +66,7 @@ target_compile_definitions(main PRIVATE
 )
 target_sources(main PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/usb/usb_descriptors.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/usb/usb_camera.c
 )
 # Our tusb_config.h must be found BEFORE the SDK's default
 target_include_directories(main BEFORE PRIVATE
