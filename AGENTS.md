@@ -30,11 +30,13 @@
 - The composite descriptors and TinyUSB config live in [usb/](usb/). `pico_enable_stdio_usb` is active alongside `tinyusb_device`; the SDK's `stdio_usb_descriptors.c` is automatically suppressed by the `LIB_TINYUSB_DEVICE` guard so our custom descriptors take precedence.
 - `tud_init()` must be called **before** `DEV_Module_Init()` because `stdio_usb_init()` (called from `stdio_init_all()`) asserts `tud_inited()` when `LIB_TINYUSB_DEVICE` is defined. The main loop's `tud_task()` services both CDC and UVC.
 - The RGB565→YUY2 conversion and frame submission happen in [main.c](main.c) via `rgb565_to_yuy2_inplace()` and `tud_video_n_frame_xfer()`.
+- **CDC serial commands:** the CDC interface accepts commands terminated by `\n` or `\r`. Currently supported:
+  - `GRAB` — captures the next grayscale frame (the `camera_to_quirc` output before quirc thresholds it) and sends it back as `IMG:<width>:<height>:<size>\n` followed by `<size>` raw 8-bit pixels. This is the same image the QR decoder sees. Use `uv run tests/test_uvc_capture.py -k grab` to test.
 - GPIO28/29 are reserved for analyzer-friendly toggles via `debug_gpio_*()` in [main.c](main.c); avoid reusing them unless you also drop the debug hooks.
 
 ## Testing
 - Hardware-in-the-loop UVC tests live in [tests/](tests/); they require the device to be flashed and enumerated before running.
-- **Test suite (Python 3.10+, unittest):** `uv run tests/test_uvc_capture.py` — dependencies (`pyserial`) are declared inline via PEP 723 and installed automatically by `uv run`. Seven tests across six `TestCase` classes:
+- **Test suite (Python 3.10+, unittest):** `uv run tests/test_uvc_capture.py` — dependencies (`pyserial`) are declared inline via PEP 723 and installed automatically by `uv run`. Fourteen tests across eight `TestCase` classes:
   - `TestUSBEnumeration.test_usb_enumeration` — verifies VID/PID, product string, and manufacturer via `system_profiler` (macOS) or sysfs (Linux).
   - `TestUSBEnumeration.test_usb_interfaces` — (Linux only) checks the device exposes exactly 5 USB interfaces.
   - `TestCDCSerial.test_cdc_serial` — opens the CDC serial port and reads firmware log output (uses `multiprocessing` for timeout safety on macOS).
@@ -42,6 +44,13 @@
   - `TestReconnect.test_reconnect` — N sequential captures (with `subTest`) checking reconnection reliability.
   - `TestRapidReconnect.test_rapid_reconnect` — 5 back-to-back captures with no inter-run delay.
   - `TestFrameNotCorrupt.test_frame_not_corrupt` — verifies the captured frame isn't solid-colour garbage.
+  - `TestGrayCapture.test_gray_capture` — captures via the Y800 (8-bit grayscale) UVC format and validates the BMP.
+  - `TestGrayCapture.test_gray_is_grayscale` — verifies every pixel truly has R == G == B (not colour data repackaged).
+  - `TestGrayCapture.test_gray_not_corrupt` — ensures the grayscale frame has real content.
+  - `TestGrayCapture.test_gray_format_negotiated` — (Linux only) parses ffmpeg's log to confirm the device delivered a `gray` stream (Y800), not a host-side colour conversion.
+  - `TestGrayGrab.test_grab_capture` — sends `GRAB` over CDC serial and validates the returned grayscale image dimensions (240×320, 76800 bytes).
+  - `TestGrayGrab.test_grab_not_corrupt` — verifies the grabbed grayscale frame isn't solid-colour garbage.
+  - `TestGrayGrab.test_grab_save_pgm` — saves the grabbed data as a PGM file and validates it.
 - Use `-k <substring>` to run a subset, e.g. `uv run tests/test_uvc_capture.py -k reconnect`.
 - Configure via environment variables: `UVC_DEVICE` (default `"UVC Control"`, use `/dev/videoN` on Linux), `UVC_RUNS` (default `10`).
 - These tests exercise the endpoint-state recovery path (see `usbd_edpt_clear_stall` / `usbd_edpt_release` in [main.c](main.c)) that prevents stale TinyUSB busy flags from blocking reconnection.

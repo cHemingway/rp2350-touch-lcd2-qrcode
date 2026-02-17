@@ -102,9 +102,16 @@ enum {
 #define UVC_VC_SUB_LEN   (TUD_VIDEO_DESC_CAMERA_TERM_LEN + \
                           TUD_VIDEO_DESC_OUTPUT_TERM_LEN)
 
-#define UVC_VS_SUB_LEN   (TUD_VIDEO_DESC_CS_VS_FMT_UNCOMPR_LEN + \
-                          TUD_VIDEO_DESC_CS_VS_FRM_UNCOMPR_CONT_LEN + \
-                          TUD_VIDEO_DESC_CS_VS_COLOR_MATCHING_LEN)
+/* Combined length of format+frame+color descriptors for one format */
+#define UVC_VS_FMT_TOTAL_LEN   (TUD_VIDEO_DESC_CS_VS_FMT_UNCOMPR_LEN + \
+                                TUD_VIDEO_DESC_CS_VS_FRM_UNCOMPR_CONT_LEN + \
+                                TUD_VIDEO_DESC_CS_VS_COLOR_MATCHING_LEN)
+
+/* VS Input Header: base (13) + 2 bmaControls bytes (one per format) */
+#define UVC_VS_INPUT_HDR_LEN   (TUD_VIDEO_DESC_CS_VS_IN_LEN + 2)
+
+/* Total VS class-specific descriptors (header + 2 formats) */
+#define UVC_VS_CLASS_TOTAL_LEN (UVC_VS_INPUT_HDR_LEN + UVC_VS_FMT_TOTAL_LEN * 2)
 
 /* Total config descriptor length */
 #define CONFIG_TOTAL_LEN  (TUD_CONFIG_DESC_LEN + \
@@ -116,10 +123,7 @@ enum {
                            TUD_VIDEO_DESC_CAMERA_TERM_LEN + \
                            TUD_VIDEO_DESC_OUTPUT_TERM_LEN + \
                            TUD_VIDEO_DESC_STD_VS_LEN + \
-                           TUD_VIDEO_DESC_CS_VS_IN_LEN + 1 /* 1 format * 1 ctrl */ + \
-                           TUD_VIDEO_DESC_CS_VS_FMT_UNCOMPR_LEN + \
-                           TUD_VIDEO_DESC_CS_VS_FRM_UNCOMPR_CONT_LEN + \
-                           TUD_VIDEO_DESC_CS_VS_COLOR_MATCHING_LEN + \
+                           UVC_VS_CLASS_TOTAL_LEN + \
                            7 /* bulk EP */)
 
 static uint8_t const desc_fs_configuration[] = {
@@ -173,16 +177,29 @@ static uint8_t const desc_fs_configuration[] = {
     /* -- Video Streaming interface -- */
     TUD_VIDEO_DESC_STD_VS(ITF_NUM_VIDEO_STRM, 0, 1, STRID_UVC_STREAMING),
 
-    /* CS VS Input Header (1 format, link to output terminal) */
-    TUD_VIDEO_DESC_CS_VS_INPUT(1, UVC_VS_SUB_LEN, EPNUM_VIDEO_IN, 0,
-                               UVC_ENTITY_CAP_OUTPUT_TERMINAL, 0, 0, 0,
-                               0 /* bmaControls */),
+    /* CS VS Input Header (2 formats, link to output terminal)
+     * Written as raw bytes because the TinyUSB macro doesn't handle
+     * bControlSize correctly for multiple formats. */
+    UVC_VS_INPUT_HDR_LEN,                   /* bLength              */
+    TUSB_DESC_CS_INTERFACE,                 /* bDescriptorType      */
+    VIDEO_CS_ITF_VS_INPUT_HEADER,           /* bDescriptorSubType   */
+    2,                                      /* bNumFormats          */
+    U16_TO_U8S_LE(UVC_VS_CLASS_TOTAL_LEN), /* wTotalLength         */
+    EPNUM_VIDEO_IN,                         /* bEndpointAddress     */
+    0,                                      /* bmInfo               */
+    UVC_ENTITY_CAP_OUTPUT_TERMINAL,         /* bTerminalLink        */
+    0,                                      /* bStillCaptureMethod  */
+    0,                                      /* bTriggerSupport      */
+    0,                                      /* bTriggerUsage        */
+    1,                                      /* bControlSize         */
+    0,                                      /* bmaControls(1) YUY2  */
+    0,                                      /* bmaControls(2) Y800  */
 
-    /* Format: Uncompressed YUY2, 16 bpp */
+    /* ---- Format 1: Uncompressed YUY2, 16 bpp ---- */
     TUD_VIDEO_DESC_CS_VS_FMT_UNCOMPR(
         1, 1, TUD_VIDEO_GUID_YUY2, 16, 1, 0, 0, 0, 0),
 
-    /* Frame: 240×320, continuous interval */
+    /* Frame 1-1: 240×320, continuous interval */
     TUD_VIDEO_DESC_CS_VS_FRM_UNCOMPR_CONT(
         1, 0,
         UVC_FRAME_WIDTH, UVC_FRAME_HEIGHT,
@@ -194,7 +211,28 @@ static uint8_t const desc_fs_configuration[] = {
         10000000 / 1,                                         /* max interval */
         10000000 / UVC_FRAME_RATE),                           /* step */
 
-    /* Color matching */
+    /* Color matching (format 1) */
+    TUD_VIDEO_DESC_CS_VS_COLOR_MATCHING(VIDEO_COLOR_PRIMARIES_BT709,
+                                        VIDEO_COLOR_XFER_CH_BT709,
+                                        VIDEO_COLOR_COEF_SMPTE170M),
+
+    /* ---- Format 2: Uncompressed Y800 (8-bit grayscale) ---- */
+    TUD_VIDEO_DESC_CS_VS_FMT_UNCOMPR(
+        2, 1, TUD_VIDEO_GUID_Y800, 8, 1, 0, 0, 0, 0),
+
+    /* Frame 2-1: 240×320, continuous interval */
+    TUD_VIDEO_DESC_CS_VS_FRM_UNCOMPR_CONT(
+        1, 0,
+        UVC_FRAME_WIDTH, UVC_FRAME_HEIGHT,
+        UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 8 * 1,          /* min bitrate */
+        UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 8 * UVC_FRAME_RATE, /* max */
+        UVC_FRAME_WIDTH * UVC_FRAME_HEIGHT * 1,               /* max buf */
+        10000000 / UVC_FRAME_RATE,                            /* default interval */
+        10000000 / UVC_FRAME_RATE,                            /* min interval */
+        10000000 / 1,                                         /* max interval */
+        10000000 / UVC_FRAME_RATE),                           /* step */
+
+    /* Color matching (format 2) */
     TUD_VIDEO_DESC_CS_VS_COLOR_MATCHING(VIDEO_COLOR_PRIMARIES_BT709,
                                         VIDEO_COLOR_XFER_CH_BT709,
                                         VIDEO_COLOR_COEF_SMPTE170M),

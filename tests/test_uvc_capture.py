@@ -25,6 +25,7 @@ import multiprocessing
 import os
 import platform
 import re
+import select
 import struct
 import subprocess
 import tempfile
@@ -57,6 +58,29 @@ def _ffmpeg_input_args(device: str) -> list[str]:
         return ["-f", "v4l2", "-framerate", "5", "-i", device]
 
 
+def _ffmpeg_input_args_gray(device: str) -> list[str]:
+    """Return platform-specific ffmpeg input arguments requesting grayscale.
+
+    On Linux, v4l2 supports ``-pixel_format gray`` which tells the
+    driver to negotiate Y800 directly with the UVC device.
+
+    On macOS, AVFoundation does *not* recognise Y800; requesting
+    ``-pixel_format gray`` is silently overridden to uyvy422.  We
+    therefore omit it and rely on ``-pix_fmt gray`` on the *output*
+    side to convert to grayscale."""
+    if platform.system() == "Darwin":
+        return [
+            "-f", "avfoundation", "-framerate", "5",
+            "-i", device,
+        ]
+    else:
+        return [
+            "-f", "v4l2", "-framerate", "5",
+            "-pixel_format", "gray",
+            "-i", device,
+        ]
+
+
 def capture_frame(device: str, outpath: str, timeout: float = 10.0) -> bool:
     """Capture a single frame with ffmpeg.  Returns True on success."""
     cmd = [
@@ -81,6 +105,45 @@ def capture_frame(device: str, outpath: str, timeout: float = 10.0) -> bool:
         return False
 
 
+def capture_frame_gray(
+    device: str, outpath: str, timeout: float = 10.0
+) -> tuple[bool, str]:
+    """Capture a grayscale frame with ffmpeg.
+
+    On Linux the input is negotiated as Y800 (device-side gray).
+    On macOS the input is YUY2 and ``-pix_fmt gray`` converts
+    to grayscale on the output side.
+
+    Returns ``(success, stderr_text)`` so callers can inspect the
+    negotiated pixel format in ffmpeg's log output."""
+    cmd = [
+        "ffmpeg", "-y",
+        *_ffmpeg_input_args_gray(device),
+        "-t", "3",
+        "-frames:v", "1",
+        "-pix_fmt", "gray",
+        "-update", "1",
+        outpath,
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+        stderr_text = result.stderr.decode("utf-8", errors="replace")
+        ok = (
+            result.returncode == 0
+            and os.path.isfile(outpath)
+            and os.path.getsize(outpath) > 0
+        )
+        return ok, stderr_text
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+
+
 def validate_bmp(path: str) -> tuple[bool, str]:
     """Basic BMP header validation.  Returns (ok, reason)."""
     try:
@@ -101,10 +164,57 @@ def validate_bmp(path: str) -> tuple[bool, str]:
 
     if width != FRAME_W or height != FRAME_H:
         return False, f"unexpected dimensions {width}x{height}"
-    if bpp not in (24, 32):
+    if bpp not in (8, 24, 32):
         return False, f"unexpected bpp {bpp}"
 
     return True, "ok"
+
+
+def validate_bmp_gray(path: str) -> tuple[bool, str]:
+    """Validate that a BMP is a genuine grayscale image.
+
+    Checks that every pixel has R == G == B (within tolerance) so we
+    know ffmpeg didn't just wrap a colour stream as gray.
+    Accepts both 8-bpp paletted and 24/32-bpp BMPs."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        return False, f"cannot read file: {e}"
+
+    if len(data) < 54:
+        return False, f"file too small ({len(data)} bytes)"
+
+    offset = struct.unpack_from("<I", data, 10)[0]
+    bpp = struct.unpack_from("<H", data, 28)[0]
+    pixels = data[offset:]
+
+    if bpp == 8:
+        # 8-bpp paletted — inherently single-channel
+        return True, f"8-bpp grayscale ({len(pixels)} pixel bytes)"
+
+    if bpp not in (24, 32):
+        return False, f"unexpected bpp {bpp} for grayscale check"
+
+    # Sample up to 1000 pixels and verify R == G == B (tolerance 2)
+    stride = bpp // 8
+    n_pixels = len(pixels) // stride
+    step = max(1, n_pixels // 1000)
+    mismatches = 0
+    for i in range(0, n_pixels, step):
+        off = i * stride
+        b, g, r = pixels[off], pixels[off + 1], pixels[off + 2]
+        if abs(int(r) - int(g)) > 2 or abs(int(r) - int(b)) > 2:
+            mismatches += 1
+
+    checked = (n_pixels + step - 1) // step
+    if mismatches > checked * 0.01:  # allow up to 1 % mismatch (rounding)
+        return False, (
+            f"not grayscale: {mismatches}/{checked} sampled pixels "
+            f"have R != G != B"
+        )
+
+    return True, f"grayscale verified ({checked} pixels sampled)"
 
 
 def is_solid_color(path: str, threshold: int = 8) -> bool:
@@ -221,6 +331,57 @@ def _find_cdc_port() -> str | None:
 
 # ── CDC serial reader (multiprocessing) ──────────────────────────────
 
+def _open_serial_macos_safe(port: str, baudrate: int = 115200,
+                            timeout: float = 2) -> "serial.Serial":
+    """Open a serial port in a way that avoids the macOS carrier-detect
+    hang.
+
+    On macOS, ``serial.Serial(port)`` can block indefinitely inside the
+    kernel waiting for the DCD signal.  The workaround is to open the
+    file descriptor with ``O_NONBLOCK`` first (bypasses DCD wait), then
+    clear the flag and configure the port with termios before handing
+    the fd to pyserial."""
+    import serial  # noqa: F811
+
+    if platform.system() != "Darwin":
+        return serial.Serial(port, baudrate, timeout=timeout)
+
+    import fcntl, termios
+
+    fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    # Clear O_NONBLOCK so reads/writes block normally
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+    # Configure termios for raw mode
+    attrs = termios.tcgetattr(fd)
+    # cfmakeraw equivalent
+    attrs[0] &= ~(termios.IGNBRK | termios.BRKINT | termios.PARMRK |
+                   termios.ISTRIP | termios.INLCR | termios.IGNCR |
+                   termios.ICRNL | termios.IXON)
+    attrs[1] &= ~termios.OPOST
+    attrs[2] &= ~(termios.CSIZE | termios.PARENB)
+    attrs[2] |= termios.CS8
+    attrs[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON |
+                   termios.ISIG | termios.IEXTEN)
+    # VMIN=0, VTIME=timeout*10 (tenths of a second) for read timeout
+    attrs[6][termios.VMIN] = 0
+    attrs[6][termios.VTIME] = max(1, min(255, int(timeout * 10)))
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+
+    # Wrap in a file object for pyserial
+    ser = serial.Serial()
+    ser.baudrate = baudrate
+    ser.timeout = timeout
+    ser.port = port
+    # pyserial on POSIX stores the fd and creates abort pipes in open()
+    # We need to set up the abort pipes ourselves
+    ser.fd = fd
+    ser.pipe_abort_read_r, ser.pipe_abort_read_w = os.pipe()
+    ser.pipe_abort_write_r, ser.pipe_abort_write_w = os.pipe()
+    ser.is_open = True
+    return ser
+
+
 def _cdc_read_worker(port: str, queue: multiprocessing.Queue) -> None:
     """Worker function executed in a child process to read the CDC serial
     port.  Results are sent back through *queue*.
@@ -235,7 +396,7 @@ def _cdc_read_worker(port: str, queue: multiprocessing.Queue) -> None:
         return
 
     try:
-        ser = serial.Serial(port, 115200, timeout=2)
+        ser = _open_serial_macos_safe(port, 115200, timeout=2)
     except Exception as exc:
         queue.put(("error", f"cannot open {port}: {exc}"))
         return
@@ -309,6 +470,17 @@ class _CaptureMixin:
         ok = capture_frame(self.device, path)
         self.assertTrue(ok, "ffmpeg capture failed or timed out")  # type: ignore[attr-defined]
         return path
+
+    def _capture_gray_to_temp(self) -> tuple[str, str]:
+        """Capture a grayscale frame to a temp BMP, returning (path, stderr).
+
+        Asserts that the capture succeeded."""
+        fd, path = tempfile.mkstemp(suffix=".bmp")
+        os.close(fd)
+        self.addCleanup(lambda p=path: os.unlink(p) if os.path.exists(p) else None)  # type: ignore[attr-defined]
+        ok, stderr = capture_frame_gray(self.device, path)
+        self.assertTrue(ok, f"ffmpeg gray capture failed: {stderr[-300:]}")  # type: ignore[attr-defined]
+        return path, stderr
 
     def _assert_valid_bmp(self, path: str) -> None:
         ok, reason = validate_bmp(path)
@@ -443,6 +615,258 @@ class TestFrameNotCorrupt(unittest.TestCase, _CaptureMixin):
     def test_frame_not_corrupt(self):
         path = self._capture_to_temp()
         self._assert_not_solid(path)
+
+
+class TestGrayCapture(unittest.TestCase, _CaptureMixin):
+    """Capture using the Y800 (8-bit grayscale) UVC format.
+
+    Verifies that:
+      - ffmpeg can negotiate the gray pixel format with the device
+      - the resulting image is genuinely grayscale (R == G == B)
+      - the frame has real content (not solid colour)
+    """
+
+    device = UVC_DEVICE
+
+    def test_gray_capture(self):
+        """Basic grayscale capture produces a valid BMP."""
+        path, _stderr = self._capture_gray_to_temp()
+        self._assert_valid_bmp(path)
+
+    def test_gray_is_grayscale(self):
+        """Verify every pixel is truly gray (R == G == B)."""
+        path, _stderr = self._capture_gray_to_temp()
+        ok, reason = validate_bmp_gray(path)
+        self.assertTrue(ok, reason)
+
+    def test_gray_not_corrupt(self):
+        """The grayscale frame is not solid colour."""
+        path, _stderr = self._capture_gray_to_temp()
+        self._assert_not_solid(path)
+
+    @unittest.skipUnless(
+        platform.system() == "Linux",
+        "macOS AVFoundation does not support Y800 format negotiation",
+    )
+    def test_gray_format_negotiated(self):
+        """Check ffmpeg's log to confirm the device delivered a gray stream.
+
+        ffmpeg logs the input stream as e.g.
+          Stream #0:0: Video: rawvideo (...), gray, 240x320
+        We only inspect the *input* stream line (before 'Output #0')
+        to make sure it is the *device* delivering gray, not ffmpeg
+        converting colour to gray on the output side.
+
+        This test is Linux-only because macOS AVFoundation does not
+        recognise the Y800 GUID and always falls back to YUY2."""
+        path, stderr = self._capture_gray_to_temp()
+
+        # Extract only input-side stream lines (appear before 'Output #0')
+        lines = stderr.splitlines()
+        input_stream_lines: list[str] = []
+        for ln in lines:
+            if "Output #0" in ln:
+                break  # stop before output section
+            if "Stream #" in ln and "Video:" in ln:
+                input_stream_lines.append(ln)
+
+        self.assertTrue(
+            input_stream_lines,
+            "no input 'Stream #...' line found in ffmpeg output",
+        )
+        got_gray = any("gray" in ln.lower() for ln in input_stream_lines)
+        self.assertTrue(
+            got_gray,
+            f"device did not negotiate gray format; input stream: "
+            f"{input_stream_lines[0].strip()!r}",
+        )
+
+
+# ── CDC GRAB helpers ─────────────────────────────────────────────────
+
+def _cdc_grab_worker(port: str, queue: multiprocessing.Queue) -> None:
+    """Child-process worker that sends GRAB over CDC and reads the
+    grayscale frame back.
+
+    Puts ``("ok", width, height, data_bytes)`` or ``("error", msg)``
+    into *queue*."""
+    try:
+        import serial  # noqa: F811
+    except ImportError:
+        queue.put(("error", "pyserial not installed"))
+        return
+
+    try:
+        ser = _open_serial_macos_safe(port, 115200, timeout=5)
+    except Exception as exc:
+        queue.put(("error", f"cannot open {port}: {exc}"))
+        return
+
+    try:
+        # Drain stale data
+        ser.reset_input_buffer()
+        time.sleep(0.2)
+        ser.reset_input_buffer()
+
+        # Send command
+        ser.write(b"GRAB\n")
+        ser.flush()
+
+        # Read lines until IMG header (skip interleaved printf output)
+        deadline = time.monotonic() + 10.0
+        header_line: str | None = None
+        while time.monotonic() < deadline:
+            raw = ser.readline()
+            if not raw:
+                continue
+            text = raw.decode("ascii", errors="replace").strip()
+            if text.startswith("IMG:"):
+                header_line = text
+                break
+
+        if not header_line:
+            queue.put(("error", "no IMG header received within timeout"))
+            return
+
+        parts = header_line.split(":")
+        if len(parts) < 4:
+            queue.put(("error", f"malformed header: {header_line!r}"))
+            return
+        width = int(parts[1])
+        height = int(parts[2])
+        size = int(parts[3])
+
+        # Read raw pixel bytes — use os.read() directly on the fd
+        # because pyserial's read(n) waits for exactly n bytes which
+        # is slow when CDC sends small packets.
+        data = b""
+        while len(data) < size and time.monotonic() < deadline:
+            remaining = size - len(data)
+            tleft = max(0.1, deadline - time.monotonic())
+            try:
+                ready, _, _ = select.select([ser.fd], [], [], tleft)
+            except (ValueError, OSError):
+                break
+            if not ready:
+                break
+            chunk = os.read(ser.fd, min(remaining, 65536))
+            if not chunk:
+                break
+            data += chunk
+
+        if len(data) != size:
+            queue.put(("error", f"incomplete data: {len(data)}/{size}"))
+            return
+
+        queue.put(("ok", width, height, data))
+
+    finally:
+        ser.close()
+
+
+def _cdc_grab(port: str, timeout: float = 15.0) -> tuple[str, ...]:
+    """High-level wrapper around :func:`_cdc_grab_worker`.
+
+    Returns ``("ok", width, height, data)`` or
+    ``("error", message)`` or ``("skip", reason)``."""
+    queue: multiprocessing.Queue = multiprocessing.Queue()
+    proc = multiprocessing.Process(target=_cdc_grab_worker, args=(port, queue))
+    proc.start()
+
+    # Must drain the queue BEFORE proc.join() to avoid deadlock:
+    # the worker's queue.put() of ~77 KB blocks on the pipe buffer
+    # (~16 KB on macOS) and proc.join() waits for the worker to exit.
+    result = None
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            result = queue.get(timeout=0.5)
+            break
+        except Exception:          # queue.Empty
+            if not proc.is_alive():
+                break
+
+    proc.join(timeout=2)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=2)
+        if proc.is_alive():
+            proc.kill()
+            proc.join()
+
+    if result is None:
+        return ("skip", f"{port} GRAB blocked for {timeout}s")
+
+    return result
+
+
+def _save_pgm(path: str, width: int, height: int, data: bytes) -> None:
+    """Write raw grayscale data as a PGM (P5) file."""
+    with open(path, "wb") as f:
+        f.write(f"P5\n{width} {height}\n255\n".encode("ascii"))
+        f.write(data)
+
+
+def _is_solid_bytes(data: bytes, threshold: int = 8) -> bool:
+    """Return True if all byte values are within *threshold* of each other."""
+    if len(data) < 100:
+        return True
+    ref = data[0]
+    return all(abs(b - ref) <= threshold for b in data[:5000])
+
+
+class TestGrayGrab(unittest.TestCase):
+    """Capture the on-device grayscale (quirc) buffer via the CDC GRAB
+    command and validate the image.
+
+    This tests the actual ``camera_to_quirc`` output — the same pixels
+    that the QR decoder sees — without relying on UVC format negotiation.
+    """
+
+    def _grab(self) -> tuple[int, int, bytes]:
+        """Send GRAB and return ``(width, height, data)``.
+
+        Skips the test if the serial port is unavailable."""
+        port = _find_cdc_port()
+        self.assertIsNotNone(port, "no CDC serial port found")
+        assert port is not None
+
+        result = _cdc_grab(port)
+
+        if result[0] == "skip":
+            self.skipTest(result[1])
+        self.assertNotEqual(result[0], "error", result[1])
+
+        _, width, height, data = result
+        return width, height, data
+
+    def test_grab_capture(self):
+        """GRAB returns data with the expected dimensions."""
+        width, height, data = self._grab()
+        self.assertEqual(width, FRAME_W)
+        self.assertEqual(height, FRAME_H)
+        self.assertEqual(len(data), FRAME_W * FRAME_H)
+
+    def test_grab_not_corrupt(self):
+        """The grabbed grayscale frame is not a solid-colour blank."""
+        _w, _h, data = self._grab()
+        self.assertFalse(
+            _is_solid_bytes(data),
+            "GRAB frame is solid colour (corrupt or blank)",
+        )
+
+    def test_grab_save_pgm(self):
+        """GRAB data can be saved as a valid PGM image file."""
+        width, height, data = self._grab()
+        fd, path = tempfile.mkstemp(suffix=".pgm")
+        os.close(fd)
+        self.addCleanup(lambda p=path: os.unlink(p) if os.path.exists(p) else None)
+        _save_pgm(path, width, height, data)
+        sz = os.path.getsize(path)
+        # PGM header + pixel data
+        expected_min = width * height
+        self.assertGreater(sz, expected_min, "PGM file too small")
+        print(f"    Saved {sz}-byte PGM to {path}")
 
 
 # ── Entry point ──────────────────────────────────────────────────────

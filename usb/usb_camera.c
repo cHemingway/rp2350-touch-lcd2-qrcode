@@ -10,6 +10,7 @@ static volatile bool uvc_tx_busy = false;
 static absolute_time_t uvc_tx_start;
 static unsigned uvc_interval_ms = 1000 / UVC_FRAME_RATE;
 static int uvc_xfer_fails = 0;
+static uint8_t uvc_current_format = UVC_FMT_YUY2;
 
 #define UVC_TX_TIMEOUT_MS   500
 #define UVC_MAX_XFER_FAILS  5
@@ -70,15 +71,49 @@ bool usb_camera_frame_slot_available(void)
     return true;
 }
 
+uint8_t usb_camera_get_format(void)
+{
+    return uvc_current_format;
+}
+
+/* Convert RGB565 (MSB-first) to 8-bit grayscale (Y) in-place.
+ * Reads 2 bytes per pixel, writes 1 byte — safe to do from the start
+ * because the write pointer always trails the read pointer. */
+static void rgb565_to_y8_inplace(uint8_t *buf, uint16_t w, uint16_t h)
+{
+    uint32_t total_pixels = (uint32_t)w * h;
+    for (uint32_t i = 0; i < total_pixels; i++) {
+        uint32_t src_off = i * 2;
+        uint16_t px = ((uint16_t)buf[src_off] << 8) | buf[src_off + 1];
+
+        int r = (px >> 11) & 0x1F; r = (r << 3) | (r >> 2);
+        int g = (px >>  5) & 0x3F; g = (g << 2) | (g >> 4);
+        int b =  px        & 0x1F; b = (b << 3) | (b >> 2);
+
+        /* BT.601 luma */
+        int y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+        if (y < 16)  y = 16;
+        if (y > 235) y = 235;
+
+        buf[i] = (uint8_t)y;
+    }
+}
+
 void usb_camera_try_stream_rgb565(uint8_t *buf, uint16_t width, uint16_t height)
 {
     if (!tud_video_n_streaming(0, 0) || uvc_tx_busy || uvc_xfer_fails >= UVC_MAX_XFER_FAILS) {
         return;
     }
 
-    rgb565_to_yuy2_inplace(buf, width, height);
+    uint32_t frame_size;
+    if (uvc_current_format == UVC_FMT_Y800) {
+        rgb565_to_y8_inplace(buf, width, height);
+        frame_size = (uint32_t)width * height;
+    } else {
+        rgb565_to_yuy2_inplace(buf, width, height);
+        frame_size = (uint32_t)width * height * 2;
+    }
 
-    uint32_t frame_size = (uint32_t)width * height * 2;
     if (tud_video_n_frame_xfer(0, 0, (void *)buf, frame_size)) {
         uvc_tx_busy = true;
         uvc_tx_start = get_absolute_time();
@@ -103,6 +138,10 @@ int tud_video_commit_cb(uint_fast8_t ctl_idx, uint_fast8_t stm_idx,
     uvc_interval_ms = parameters->dwFrameInterval / 10000;
     if (uvc_interval_ms == 0) {
         uvc_interval_ms = 1;
+    }
+    uvc_current_format = parameters->bFormatIndex;
+    if (uvc_current_format == 0) {
+        uvc_current_format = UVC_FMT_YUY2;
     }
     uvc_xfer_fails = 0;
     uvc_tx_busy = false;

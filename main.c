@@ -30,6 +30,11 @@
 
 struct quirc *g_qr;
 
+/* Grayscale snapshot buffer for CDC GRAB command.
+ * Filled during camera_to_quirc() before quirc_end() destroys the data. */
+static uint8_t *g_gray_snapshot;
+static volatile bool grab_pending;
+
 void debug_gpio_setup(void)
 {
     gpio_init(DEBUG_GPIO_A);
@@ -56,7 +61,8 @@ void print_memory_usage() {
     printf("Largest free block: %d bytes\n", info.ordblks);
 }
 
-void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer, bool msb_first) {
+void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer, bool msb_first,
+                     uint8_t *snapshot) {
     // Get pointer to quirc image buffer
     uint8_t *quirc_buffer = quirc_begin(qr, NULL, NULL);
 
@@ -77,11 +83,84 @@ void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer, bool msb_first) {
 
         // Convert to grayscale using 32-bit accumulator to avoid overflow
         uint32_t gray = (uint32_t)r * 299u + (uint32_t)g * 587u + (uint32_t)b * 114u;
-        quirc_buffer[i] = (uint8_t)(gray / 1000u);
+        uint8_t val = (uint8_t)(gray / 1000u);
+        quirc_buffer[i] = val;
+        if (snapshot) snapshot[i] = val;
     }
 
-    // Notify quirc that the image is ready
+    // Notify quirc that the image is ready — thresholds the buffer,
+    // which is why we snapshot *before* this call.
     quirc_end(qr);
+}
+
+/*----------------------------------------------------------------
+ * CDC serial command handler
+ *
+ * Supported commands (sent by the host, terminated by \n or \r):
+ *   GRAB  – capture the next grayscale frame and send it back as
+ *           a header line followed by raw 8-bit pixel data.
+ *
+ * Protocol:
+ *   Host  →  "GRAB\n"
+ *   Dev   ←  "IMG:<width>:<height>:<size>\n"  (ASCII header)
+ *   Dev   ←  <size> raw bytes (row-major 8-bit grayscale)
+ *----------------------------------------------------------------*/
+
+static void handle_cdc_commands(void)
+{
+    if (!tud_cdc_available()) return;
+
+    static char cmd_buf[16];
+    static uint8_t cmd_len = 0;
+
+    while (tud_cdc_available()) {
+        uint8_t c;
+        tud_cdc_read(&c, 1);
+        if (c == '\n' || c == '\r') {
+            cmd_buf[cmd_len] = '\0';
+            if (cmd_len > 0 && strcmp(cmd_buf, "GRAB") == 0) {
+                grab_pending = true;
+            }
+            cmd_len = 0;
+        } else if (cmd_len < sizeof(cmd_buf) - 1) {
+            cmd_buf[cmd_len++] = (char)c;
+        }
+    }
+}
+
+static void send_gray_snapshot(void)
+{
+    if (!g_gray_snapshot) return;
+
+    uint32_t size = (uint32_t)CAM_HEIGHT * CAM_WIDTH;
+
+    /* Flush any pending printf output so the header appears cleanly. */
+    fflush(stdout);
+    tud_cdc_write_flush();
+    tud_task();
+
+    /* ASCII header */
+    char hdr[48];
+    int hdr_len = snprintf(hdr, sizeof(hdr), "IMG:%d:%d:%lu\n",
+                           CAM_WIDTH, CAM_HEIGHT, (unsigned long)size);
+    tud_cdc_write(hdr, (uint32_t)hdr_len);
+    tud_cdc_write_flush();
+    tud_task();
+
+    /* Raw pixel data in chunks */
+    uint32_t sent = 0;
+    while (sent < size) {
+        tud_task();
+        uint32_t avail = tud_cdc_write_available();
+        if (avail == 0) continue;
+        uint32_t chunk = size - sent;
+        if (chunk > avail) chunk = avail;
+        uint32_t written = tud_cdc_write(g_gray_snapshot + sent, chunk);
+        tud_cdc_write_flush();
+        sent += written;
+    }
+    tud_cdc_write_flush();
+    tud_task();
 }
 
 int main(void)
@@ -137,13 +216,20 @@ int main(void)
     config_cam_buffer(); // config buffer
     start_cam();         // start streaming
 
+    /* Grayscale snapshot buffer for CDC GRAB command */
+    g_gray_snapshot = (uint8_t *)malloc(CAM_HEIGHT * CAM_WIDTH);
+    if (!g_gray_snapshot) {
+        printf("Warning: could not allocate GRAB snapshot buffer\n");
+    }
+
     /* Show memory usage */
     print_memory_usage();
 
     absolute_time_t loop_time = get_absolute_time();
     while(1)
     {
-        tud_task();  /* service USB — must be called frequently */
+        tud_task();              /* service USB */
+        handle_cdc_commands();   /* check for CDC serial commands */
 
         if (buffer_ready)
         {
@@ -165,9 +251,17 @@ int main(void)
             Paint_DrawImage(cam_ptr, 0, 0, LCD_2IN.WIDTH, LCD_2IN.HEIGHT);
 
             // Process camera buffer for QR code, TODO: run on 2nd core
+            // When a GRAB is pending, snapshot the grayscale data before
+            // quirc_end() thresholds it.
             MEASURE_TIME("camera_to_quirc", 
-                camera_to_quirc(g_qr, Paint.Image, true);
+                camera_to_quirc(g_qr, Paint.Image, true,
+                                grab_pending ? g_gray_snapshot : NULL);
             );
+
+            if (grab_pending) {
+                grab_pending = false;
+                send_gray_snapshot();
+            }
 
             debug_gpio_set(false, true);
 

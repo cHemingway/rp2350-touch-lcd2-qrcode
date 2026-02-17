@@ -16,4 +16,12 @@
 #define UVC_FRAME_HEIGHT  320
 #define UVC_FRAME_RATE    5     /* declared default; host may negotiate */
 
+/* Y800 GUID for 8-bit grayscale uncompressed format */
+#define TUD_VIDEO_GUID_Y800  0x59,0x38,0x30,0x30,0x00,0x00,0x10,0x00, \
+                             0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71
+
+/* Format indices (1-based, matching descriptor order) */
+#define UVC_FMT_YUY2   1
+#define UVC_FMT_Y800   2
+
 #endif /* _USB_DESCRIPTORS_H_ */
