@@ -295,7 +295,10 @@ int main(void)
                     char buf[30];
                     printf("QR Code Data: %.*s\n", data.payload_len, data.payload);
                     sprintf(buf, "%19s", data.payload);
-                    Paint_DrawString_EN(300, 10, buf, &Font12, WHITE, BLACK);
+                    // Show text mirrored, to undo mirrored display
+                    Paint_SetMirroring(MIRROR_HORIZONTAL);
+                    Paint_DrawString_EN(10, 30, buf, &Font12, WHITE, BLACK);
+                    Paint_SetMirroring(MIRROR_NONE);
                 } else {
                     printf("Failed to decode QR code: %d\n", err);
                 }
