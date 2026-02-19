@@ -206,7 +206,7 @@ int main(void)
         exit(0);
     }
 
-    if (quirc_resize(g_qr, CAM_HEIGHT, CAM_WIDTH) < 0) {
+    if (quirc_resize(g_qr, CAM_WIDTH, CAM_HEIGHT) < 0) {
         perror("Failed to allocate video memory");
         exit(0);
     }
