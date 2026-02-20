@@ -1,8 +1,8 @@
 """build_helpers.py – Shared build, flash, and tool-detection utilities.
 
-Used by test_uvc_capture.py (hardware-in-the-loop) and
-test_qemu_quirc.py (QEMU-based quirc tests) to avoid duplicating
-cmake/picotool logic across test files.
+Used by test_uvc_capture.py (hardware-in-the-loop),
+test_qemu_quirc.py, and test_rgb565_gray.py (QEMU-based tests)
+to avoid duplicating cmake/picotool/QEMU logic across test files.
 """
 
 import glob
@@ -228,3 +228,93 @@ def build_and_flash(
             )
 
     return True, log
+
+
+# ── QEMU Cortex-M33 test helpers ─────────────────────────────────────
+
+QEMU_DIR = os.path.join(TESTS_DIR, "qemu_m33")
+
+
+def qemu_cmake_clean() -> None:
+    """Remove the CMake build tree for tests/qemu_m33."""
+    shutil.rmtree(os.path.join(QEMU_DIR, "build"), ignore_errors=True)
+
+
+def qemu_cmake_build(mode: str) -> str:
+    """Configure and build the qemu_m33 test suite.
+
+    *mode*: ``"arm"`` for cross-compiled bare-metal ELFs,
+            ``"native"`` for host-compiled binaries.
+
+    Returns combined stdout + stderr of all sub-commands.
+    """
+    build_dir = os.path.join(QEMU_DIR, "build", mode)
+
+    configure_cmd = ["cmake", "-B", build_dir, "-S", QEMU_DIR]
+    if mode == "arm":
+        toolchain = os.path.join(QEMU_DIR, "toolchain-arm-m33.cmake")
+        configure_cmd += ["-DCMAKE_TOOLCHAIN_FILE=" + toolchain]
+
+    result = subprocess.run(
+        configure_cmd, capture_output=True, text=True, timeout=60,
+    )
+    out = result.stdout + "\n" + result.stderr
+    if result.returncode != 0:
+        return out
+
+    result = subprocess.run(
+        ["cmake", "--build", build_dir],
+        capture_output=True, text=True, timeout=120,
+    )
+    out += result.stdout + "\n" + result.stderr
+    return out
+
+
+def run_native_test(binary_name: str) -> str:
+    """Build the native test suite and run *binary_name*.
+
+    Returns combined build + run output.
+    """
+    build_out = qemu_cmake_build("native")
+    exe = os.path.join(QEMU_DIR, "build", "native", binary_name)
+    if not os.path.isfile(exe):
+        return build_out + f"\nERROR: {exe} not found"
+
+    result = subprocess.run(
+        [exe], capture_output=True, text=True, timeout=30, cwd=QEMU_DIR,
+    )
+    return build_out + result.stdout + "\n" + result.stderr
+
+
+def run_qemu_elf(elf_name: str) -> str:
+    """Run an ARM ELF in QEMU MPS2-AN505 and return combined output.
+
+    Builds the ARM target first if the ELF is missing.  Uses
+    ``gtimeout`` / ``timeout`` to kill QEMU after 10 s because the
+    bare-metal test loops in WFI after printing results.
+    """
+    elf = os.path.join(QEMU_DIR, "build", "arm", elf_name)
+    if not os.path.isfile(elf):
+        build_out = qemu_cmake_build("arm")
+        if not os.path.isfile(elf):
+            return build_out + f"\nERROR: {elf} not found after build"
+
+    timeout_cmd = shutil.which("gtimeout") or shutil.which("timeout")
+    cmd = [
+        "qemu-system-arm",
+        "-machine", "mps2-an505",
+        "-cpu", "cortex-m33",
+        "-nographic",
+        "-no-reboot",
+        "-kernel", elf,
+    ]
+    if timeout_cmd:
+        cmd = [timeout_cmd, "10"] + cmd
+
+    result = subprocess.run(
+        cmd,
+        capture_output=True, text=True, timeout=15,
+        cwd=QEMU_DIR,
+        stdin=subprocess.DEVNULL,
+    )
+    return result.stdout + "\n" + result.stderr
