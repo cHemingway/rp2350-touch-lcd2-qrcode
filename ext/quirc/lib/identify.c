@@ -25,6 +25,13 @@
 #endif // QUIRC_USE_TGMATH
 #include "quirc_internal.h"
 
+#ifdef BENCH_QUIRC_INTERNALS
+/* DWT cycle counts for: [0]=otsu [1]=pixels_setup [2]=finder_scan [3]=test_grouping */
+volatile uint32_t quirc_bench_phase_cycles[4];
+/* DWT cycle counts for extract: [0]=perspective_map [1]=read_cells */
+volatile uint32_t quirc_bench_extract_cycles[2];
+#endif
+
 /************************************************************************
  * Linear algebra routines
  */
@@ -1105,14 +1112,38 @@ void quirc_end(struct quirc *q)
 {
 	int i;
 
+#ifdef BENCH_QUIRC_INTERNALS
+#define _BENCH_DWT_CYCCNT (*(volatile uint32_t *)0xE0001004)
+	volatile uint32_t *_bc = quirc_bench_phase_cycles;
+	uint32_t _t0 = _BENCH_DWT_CYCCNT;
+#endif
+
 	uint8_t threshold = otsu(q);
+
+#ifdef BENCH_QUIRC_INTERNALS
+	{ uint32_t _now = _BENCH_DWT_CYCCNT; _bc[0] = _now - _t0; _t0 = _now; }
+#endif
+
 	pixels_setup(q, threshold);
+
+#ifdef BENCH_QUIRC_INTERNALS
+	{ uint32_t _now = _BENCH_DWT_CYCCNT; _bc[1] = _now - _t0; _t0 = _now; }
+#endif
 
 	for (i = 0; i < q->h; i++)
 		finder_scan(q, i);
 
+#ifdef BENCH_QUIRC_INTERNALS
+	{ uint32_t _now = _BENCH_DWT_CYCCNT; _bc[2] = _now - _t0; _t0 = _now; }
+#endif
+
 	for (i = 0; i < q->num_capstones; i++)
 		test_grouping(q, i);
+
+#ifdef BENCH_QUIRC_INTERNALS
+	_bc[3] = _BENCH_DWT_CYCCNT - _t0;
+#undef _BENCH_DWT_CYCCNT
+#endif
 }
 
 void quirc_extract(const struct quirc *q, int index,
@@ -1126,6 +1157,12 @@ void quirc_extract(const struct quirc *q, int index,
 
 	if (index < 0 || index > q->num_grids)
 		return;
+
+#ifdef BENCH_QUIRC_INTERNALS
+#define _BENCH_DWT_CYCCNT (*(volatile uint32_t *)0xE0001004)
+	volatile uint32_t *_ec = quirc_bench_extract_cycles;
+	uint32_t _t0 = _BENCH_DWT_CYCCNT;
+#endif
 
 	perspective_map(qr->c, 0.0, 0.0, &code->corners[0]);
 	perspective_map(qr->c, qr->grid_size, 0.0, &code->corners[1]);
@@ -1141,6 +1178,10 @@ void quirc_extract(const struct quirc *q, int index,
 	if (code->size > QUIRC_MAX_GRID_SIZE)
 		return;
 
+#ifdef BENCH_QUIRC_INTERNALS
+	{ uint32_t _now = _BENCH_DWT_CYCCNT; _ec[0] = _now - _t0; _t0 = _now; }
+#endif
+
 	for (y = 0; y < qr->grid_size; y++) {
 		int x;
 		for (x = 0; x < qr->grid_size; x++) {
@@ -1150,4 +1191,9 @@ void quirc_extract(const struct quirc *q, int index,
 			i++;
 		}
 	}
+
+#ifdef BENCH_QUIRC_INTERNALS
+	_ec[1] = _BENCH_DWT_CYCCNT - _t0;
+#undef _BENCH_DWT_CYCCNT
+#endif
 }

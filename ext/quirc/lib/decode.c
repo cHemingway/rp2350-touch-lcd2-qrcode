@@ -19,6 +19,12 @@
 #include <string.h>
 #include <stdlib.h>
 
+#ifdef BENCH_QUIRC_INTERNALS
+/* DWT cycle counts for decode phases:
+ * [0]=read_format  [1]=read_data  [2]=codestream_ecc  [3]=decode_payload */
+volatile uint32_t quirc_bench_decode_cycles[4];
+#endif
+
 #define MAX_POLY       64
 
 /************************************************************************
@@ -901,12 +907,22 @@ quirc_decode_error_t quirc_decode(const struct quirc_code *code,
 	    data->version > QUIRC_MAX_VERSION)
 		return QUIRC_ERROR_INVALID_VERSION;
 
+#ifdef BENCH_QUIRC_INTERNALS
+#define _BENCH_DWT_CYCCNT (*(volatile uint32_t *)0xE0001004)
+	volatile uint32_t *_dc = quirc_bench_decode_cycles;
+	uint32_t _t0 = _BENCH_DWT_CYCCNT;
+#endif
+
 	/* Read format information -- try both locations */
 	err = read_format(code, data, 0);
 	if (err)
 		err = read_format(code, data, 1);
 	if (err)
 		return err;
+
+#ifdef BENCH_QUIRC_INTERNALS
+	{ uint32_t _now = _BENCH_DWT_CYCCNT; _dc[0] = _now - _t0; _t0 = _now; }
+#endif
 
 	/*
 	 * Borrow data->payload to store the raw bits.
@@ -919,15 +935,29 @@ quirc_decode_error_t quirc_decode(const struct quirc_code *code,
 	ds.raw = data->payload;
 
 	read_data(code, data, &ds);
+
+#ifdef BENCH_QUIRC_INTERNALS
+	{ uint32_t _now = _BENCH_DWT_CYCCNT; _dc[1] = _now - _t0; _t0 = _now; }
+#endif
+
 	err = codestream_ecc(data, &ds);
 	if (err)
 		return err;
+
+#ifdef BENCH_QUIRC_INTERNALS
+	{ uint32_t _now = _BENCH_DWT_CYCCNT; _dc[2] = _now - _t0; _t0 = _now; }
+#endif
 
 	ds.raw = NULL; /* We've done with this buffer. */
 
 	err = decode_payload(data, &ds);
 	if (err)
 		return err;
+
+#ifdef BENCH_QUIRC_INTERNALS
+	_dc[3] = _BENCH_DWT_CYCCNT - _t0;
+#undef _BENCH_DWT_CYCCNT
+#endif
 
 	return QUIRC_SUCCESS;
 }
