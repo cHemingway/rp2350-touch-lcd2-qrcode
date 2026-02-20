@@ -35,12 +35,45 @@
                (unsigned long)(_cyc / DWT_CYCCNT_MHZ)); \
     } while (0)
 
+#define DWT_BENCH_STORE(name, out_var, block) \
+    do { \
+        dwt_reset(); \
+        block \
+        (out_var) = dwt_read(); \
+        printf("DWT %-22s %8lu cyc  %6lu us\n", \
+               name ":", (unsigned long)(out_var), \
+               (unsigned long)((out_var) / DWT_CYCCNT_MHZ)); \
+    } while (0)
+
 struct quirc *g_qr;
 
 /* Grayscale snapshot buffer for CDC GRAB command.
  * Filled during camera_to_quirc() before quirc_end() destroys the data. */
 static uint8_t *g_gray_snapshot;
 static volatile bool grab_pending;
+
+/* Fast full-frame copy from camera RGB565 little-endian words to
+ * Paint/LCD RGB565 byte stream (MSB first per pixel). */
+static inline void camera_rgb565_to_paint_image(const uint8_t *src,
+                                                uint8_t *dst,
+                                                size_t pixel_count)
+{
+    size_t pair_count = pixel_count >> 1; /* 2 pixels per 32-bit word */
+    const uint32_t *src32 = (const uint32_t *)src;
+    uint32_t *dst32 = (uint32_t *)dst;
+
+    for (size_t i = 0; i < pair_count; i++) {
+        uint32_t v = src32[i];
+        v = ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
+        dst32[i] = v;
+    }
+
+    if (pixel_count & 1u) {
+        size_t off = (pixel_count - 1u) * 2u;
+        dst[off] = src[off + 1u];
+        dst[off + 1u] = src[off];
+    }
+}
 
 void debug_gpio_setup(void)
 {
@@ -237,19 +270,27 @@ int main(void)
             int64_t capture_time = absolute_time_diff_us(loop_time, get_absolute_time());
             loop_time = get_absolute_time();
 
+            uint32_t cyc_paint = 0;
+            uint32_t cyc_camera_to_quirc = 0;
+            uint32_t cyc_lcd = 0;
+            uint32_t cyc_frame_work = 0;
+            uint32_t cyc_other = 0;
+            absolute_time_t frame_work_start = get_absolute_time();
+
 
             // Draw camera image to LCD buffer
-            DWT_BENCH("Paint_DrawImage",
-                Paint_DrawImage(cam_ptr, 0, 0, LCD_2IN.WIDTH, LCD_2IN.HEIGHT);
-            );
+                DWT_BENCH_STORE("Paint_DrawImage", cyc_paint,
+                    camera_rgb565_to_paint_image(cam_ptr, Paint.Image,
+                                                 (size_t)LCD_2IN.WIDTH * LCD_2IN.HEIGHT);
+                );
 
             // Process camera buffer for QR code, TODO: run on 2nd core
             // When a GRAB is pending, snapshot the grayscale data before
             // quirc_end() thresholds it.
-            DWT_BENCH("camera_to_quirc",
-                camera_to_quirc(g_qr, Paint.Image, true,
-                                grab_pending ? g_gray_snapshot : NULL);
-            );
+                DWT_BENCH_STORE("camera_to_quirc", cyc_camera_to_quirc,
+                    camera_to_quirc(g_qr, Paint.Image, true,
+                                    grab_pending ? g_gray_snapshot : NULL);
+                );
 
             if (grab_pending) {
                 grab_pending = false;
@@ -314,11 +355,27 @@ int main(void)
                 Paint_DrawString_EN(10, 10, buf, &Font16, WHITE, BLACK);
                 Paint_SetMirroring(MIRROR_NONE); 
             }
-            DWT_BENCH("LCD_2IN_Display",
+            DWT_BENCH_STORE("LCD_2IN_Display", cyc_lcd,
                 LCD_2IN_Display((UBYTE *)BlackImage);
             );
 
             usb_camera_try_stream_rgb565(Paint.Image, CAM_WIDTH, CAM_HEIGHT);
+            int64_t frame_work_us = absolute_time_diff_us(frame_work_start, get_absolute_time());
+            cyc_frame_work = (uint32_t)(frame_work_us * (int64_t)DWT_CYCCNT_MHZ);
+
+            {
+                uint32_t cyc_accounted = cyc_paint + cyc_camera_to_quirc + cyc_lcd;
+                cyc_other = (cyc_frame_work > cyc_accounted) ? (cyc_frame_work - cyc_accounted) : 0;
+
+                printf("DWT %-22s %8lu cyc  %6lu us\n",
+                       "frame_work:",
+                       (unsigned long)cyc_frame_work,
+                       (unsigned long)(cyc_frame_work / DWT_CYCCNT_MHZ));
+                printf("DWT %-22s %8lu cyc  %6lu us\n",
+                       "frame_other:",
+                       (unsigned long)cyc_other,
+                       (unsigned long)(cyc_other / DWT_CYCCNT_MHZ));
+            }
 
             debug_gpio_set(false, false);
             
