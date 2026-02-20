@@ -40,6 +40,7 @@ target_include_directories(bench_quirc PRIVATE
 target_compile_options(bench_quirc PRIVATE -O2)
 target_compile_definitions(bench_quirc PRIVATE
     QUIRC_FLOAT_TYPE=float
+    QUIRC_USE_TGMATH=1
     BENCH_QUIRC_INTERNALS
 )
 

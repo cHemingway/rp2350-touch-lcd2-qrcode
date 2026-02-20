@@ -53,6 +53,8 @@ pico_generate_pio_header(main ${CMAKE_CURRENT_LIST_DIR}/lib/CAM/picampinos.pio O
 # tinyusb_device lets us supply custom composite descriptors.
 pico_enable_stdio_usb(main 1)
 target_compile_definitions(main PRIVATE
+    QUIRC_FLOAT_TYPE=float # Use single-precision float for Otsu's method (M33 FPV5-SP has no hardware double)
+    QUIRC_USE_TGMATH=1
     # Re-enable reset interfaces (SDK disables them when LIB_TINYUSB_DEVICE is set)
     PICO_STDIO_USB_ENABLE_RESET_VIA_VENDOR_INTERFACE=1
     PICO_STDIO_USB_ENABLE_RESET_VIA_BAUD_RATE=1
@@ -93,3 +95,6 @@ target_link_libraries(main
     hardware_dma
     hardware_adc
 )
+
+# Standalone benchmark (no peripherals — just quirc + DWT profiling)
+add_subdirectory(bench)
