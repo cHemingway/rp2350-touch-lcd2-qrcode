@@ -22,6 +22,23 @@ On Linux, replace `-f avfoundation -i "UVC Control"` with `-f v4l2 -i /dev/video
 ### Credits
 - Camera/LCD/GUI/Fonts library from Waveshare, in [lib](lib) folder. Unknown license.
 - QR Code library [dlbeer/quirc](https://github.com/dlbeer/quirc) in [ext/quirc](ext/quirc), under [ISC License](/ext/quirc/LICENSE)
+- QEMU Cortex-M33 test harness inspired by [ajblane/armv8m-hello](https://github.com/ajblane/armv8m-hello) (vector table layout) and [passingduck/cortex-m-hello-world](https://github.com/passingduck/cortex-m-hello-world) (linker script / boot sequence)
+
+### QEMU Cortex-M33 Tests
+The quirc QR decoder can be tested on an emulated Cortex-M33 (QEMU MPS2-AN505) without hardware:
+
+```sh
+# Build and run in QEMU
+make -C tests/qemu_m33 test
+
+# Native sanity check (host compiler)
+make -C tests/qemu_m33 native
+
+# Python test suite (all tests)
+python3 tests/test_qemu_quirc.py -v
+```
+
+Requires `arm-none-eabi-gcc`, `qemu-system-arm`, and `gtimeout` (or `timeout`).
 
 ### TODO/Issues
 - Considerable image tearing prevents QR code decoding working
