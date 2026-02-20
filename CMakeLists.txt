@@ -39,6 +39,7 @@ include_directories(./lib/GUI)
 include_directories(./lib/LCD)
 include_directories(./lib/CAM)
 include_directories(./ext/quirc/lib)
+include_directories(./bench)
 
 # generate executable file
 add_executable(main 

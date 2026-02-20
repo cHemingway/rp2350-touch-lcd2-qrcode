@@ -9,6 +9,7 @@
 #include "cam.h"
 
 #include "quirc.h"
+#include "dwt.h"
 
 #include "tusb.h"
 #include "usb_camera.h"
@@ -19,13 +20,18 @@
 #define DEBUG_GPIO_A    28
 #define DEBUG_GPIO_B    29
 
-// Macro to measure time for a block of code (uses absolute_time_t)
-#define MEASURE_TIME(name, block) \
+
+// DWT cycle-accurate benchmark macro (RP2350 runs at 150 MHz)
+// Reports cycles and derived microseconds (cycles / 150).
+#define DWT_CYCCNT_MHZ 150u
+#define DWT_BENCH(name, block) \
     do { \
-        absolute_time_t start_time = get_absolute_time(); \
+        dwt_reset(); \
         block \
-        int64_t elapsed_time = absolute_time_diff_us(start_time, get_absolute_time()); \
-        printf("%s took %lld ms\n", name, elapsed_time / 1000); \
+        uint32_t _cyc = dwt_read(); \
+        printf("DWT %-22s %8lu cyc  %6lu us\n", \
+               name ":", (unsigned long)_cyc, \
+               (unsigned long)(_cyc / DWT_CYCCNT_MHZ)); \
     } while (0)
 
 struct quirc *g_qr;
@@ -178,6 +184,9 @@ int main(void)
     /* Debug GPIO setup */
     debug_gpio_setup();
 
+    /* Enable DWT cycle counter for benchmarking */
+    dwt_init();
+
     printf("USB composite device init (CDC + UVC camera)\r\n");
 
     /* LCD Init */
@@ -244,16 +253,16 @@ int main(void)
             int64_t capture_time = absolute_time_diff_us(loop_time, get_absolute_time());
             loop_time = get_absolute_time();
 
-            // Process and display image
-            absolute_time_t start_time = get_absolute_time();
 
             // Draw camera image to LCD buffer
-            Paint_DrawImage(cam_ptr, 0, 0, LCD_2IN.WIDTH, LCD_2IN.HEIGHT);
+            DWT_BENCH("Paint_DrawImage",
+                Paint_DrawImage(cam_ptr, 0, 0, LCD_2IN.WIDTH, LCD_2IN.HEIGHT);
+            );
 
             // Process camera buffer for QR code, TODO: run on 2nd core
             // When a GRAB is pending, snapshot the grayscale data before
             // quirc_end() thresholds it.
-            MEASURE_TIME("camera_to_quirc", 
+            DWT_BENCH("camera_to_quirc",
                 camera_to_quirc(g_qr, Paint.Image, true,
                                 grab_pending ? g_gray_snapshot : NULL);
             );
@@ -273,7 +282,7 @@ int main(void)
                 struct quirc_data data;
                 quirc_decode_error_t err;
                 // Extract the first QR code
-                MEASURE_TIME("quirc_extract",
+                DWT_BENCH("quirc_extract",
                     quirc_extract(g_qr, 0, &code);
                 );
                 // Display lines around QR code
@@ -282,13 +291,17 @@ int main(void)
                                    code.corners[(i + 1) % 4].x, code.corners[(i + 1) % 4].y,
                                    RED,
                                    DOT_PIXEL_2X2,
-                                   LINE_STYLE_DOTTED);
+                                   LINE_STYLE_SOLID);
                 }
                 // Decode the QR code
-                err = quirc_decode(&code, &data);
+                DWT_BENCH("quirc_decode",
+                    err = quirc_decode(&code, &data);
+                );
                 if (err == QUIRC_ERROR_DATA_ECC) { // Handle mirrored QR codes
                     quirc_flip(&code);
-                    err = quirc_decode(&code, &data);
+                    DWT_BENCH("quirc_decode_flip",
+                        err = quirc_decode(&code, &data);
+                    );
                 }
 
                 if (err == QUIRC_SUCCESS) {
@@ -304,8 +317,6 @@ int main(void)
                 }
             }
 
-            int64_t process_time = absolute_time_diff_us(start_time, get_absolute_time());
-            printf("Processing Time: %lld ms\r\n", process_time/1000);
 
             // Display FPS on LCD
             printf("Capture Time: %lld ms\r\n", capture_time/1000);
@@ -318,8 +329,10 @@ int main(void)
                 Paint_SetMirroring(MIRROR_HORIZONTAL);
                 Paint_DrawString_EN(10, 10, buf, &Font16, WHITE, BLACK);
                 Paint_SetMirroring(MIRROR_NONE); 
-                LCD_2IN_Display((UBYTE *)BlackImage);
             }
+            DWT_BENCH("LCD_2IN_Display",
+                LCD_2IN_Display((UBYTE *)BlackImage);
+            );
 
             usb_camera_try_stream_rgb565(Paint.Image, CAM_WIDTH, CAM_HEIGHT);
 
