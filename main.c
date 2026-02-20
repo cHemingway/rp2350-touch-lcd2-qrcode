@@ -10,6 +10,7 @@
 
 #include "quirc.h"
 #include "dwt.h"
+#include "rgb565_to_gray.h"
 
 #include "tusb.h"
 #include "usb_camera.h"
@@ -69,33 +70,16 @@ void print_memory_usage() {
 
 void camera_to_quirc(struct quirc *qr, uint8_t *camera_buffer, bool msb_first,
                      uint8_t *snapshot) {
-    // Get pointer to quirc image buffer
+    int n = CAM_HEIGHT * CAM_WIDTH;
     uint8_t *quirc_buffer = quirc_begin(qr, NULL, NULL);
 
-    // Copy camera buffer to quirc buffer, converting from RGB565 to grayscale
-    for (int i = 0, idx = 0; i < CAM_HEIGHT * CAM_WIDTH; i++, idx += 2)
-    {
-        uint16_t pixel = msb_first
-            ? ((uint16_t)camera_buffer[idx] << 8) | camera_buffer[idx + 1]
-            : ((uint16_t)camera_buffer[idx]) | ((uint16_t)camera_buffer[idx + 1] << 8);
-        uint8_t r = (pixel >> 11) & 0x1F;
-        uint8_t g = (pixel >> 5) & 0x3F;
-        uint8_t b = pixel & 0x1F;
+    /* RGB565 → grayscale using SIMD-accelerated path */
+    rgb565_to_gray(camera_buffer, quirc_buffer, n, msb_first);
 
-        // Convert 5 bit and 6 bit color to 8 bit
-        r = (r << 3) | (r >> 2);
-        g = (g << 2) | (g >> 4);
-        b = (b << 3) | (b >> 2);
+    /* Snapshot the grayscale data before quirc_end() thresholds it */
+    if (snapshot)
+        memcpy(snapshot, quirc_buffer, (size_t)n);
 
-        // Convert to grayscale using 32-bit accumulator to avoid overflow
-        uint32_t gray = (uint32_t)r * 299u + (uint32_t)g * 587u + (uint32_t)b * 114u;
-        uint8_t val = (uint8_t)(gray / 1000u);
-        quirc_buffer[i] = val;
-        if (snapshot) snapshot[i] = val;
-    }
-
-    // Notify quirc that the image is ready — thresholds the buffer,
-    // which is why we snapshot *before* this call.
     quirc_end(qr);
 }
 

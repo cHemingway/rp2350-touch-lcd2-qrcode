@@ -44,6 +44,7 @@ include_directories(./bench)
 # generate executable file
 add_executable(main 
 main.c
+rgb565_to_gray.c
 ${DIR_quirc_SRCS}
 )
 
