@@ -6,8 +6,10 @@
  * Native build: reads the BMP from disk via standard C I/O.
  *
  * Build & run:
- *   make -C tests/qemu_m33 test      # QEMU
- *   make -C tests/qemu_m33 native    # host
+ *   cmake -B tests/qemu_m33/build/arm -S tests/qemu_m33 -DCMAKE_TOOLCHAIN_FILE=tests/qemu_m33/toolchain-arm-m33.cmake
+ *   cmake --build tests/qemu_m33/build/arm    # QEMU ELF
+ *   cmake -B tests/qemu_m33/build/native -S tests/qemu_m33
+ *   cmake --build tests/qemu_m33/build/native # host binary
  *
  * This runs on the MPS2-AN505 QEMU machine (Cortex-M33 with DSP + FPU).
  */

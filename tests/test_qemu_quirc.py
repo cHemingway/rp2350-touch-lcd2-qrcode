@@ -10,8 +10,14 @@ QEMU's MPS2-AN505 machine (Cortex-M33 with DSP + FPU) and checks
 that the QR code is decoded successfully.
 
 Requirements (system):
+    cmake               – CMake 3.20+
     arm-none-eabi-gcc   – ARM cross-compiler
     qemu-system-arm     – QEMU ARM emulator
+
+Build manually:
+    cmake -B tests/qemu_m33/build/arm -S tests/qemu_m33 \\
+          -DCMAKE_TOOLCHAIN_FILE=tests/qemu_m33/toolchain-arm-m33.cmake
+    cmake --build tests/qemu_m33/build/arm
 
 Run:
     python tests/test_qemu_quirc.py            # all tests
@@ -32,18 +38,64 @@ def _has_tool(name: str) -> bool:
     return shutil.which(name) is not None
 
 
-def _make(target: str = "", clean: bool = False) -> str:
-    """Run a make target inside tests/qemu_m33 and return combined output."""
-    if clean:
-        subprocess.run(
-            ["make", "-C", QEMU_DIR, "clean"],
-            capture_output=True, timeout=30,
-        )
+def _cmake_clean() -> None:
+    """Remove the CMake build tree for tests/qemu_m33."""
+    import shutil as _shutil
+    _shutil.rmtree(os.path.join(QEMU_DIR, "build"), ignore_errors=True)
+
+
+def _cmake_build(mode: str) -> str:
+    """
+    Configure and build via CMake, then (for native) run the binary.
+
+    mode: "arm"    – cross-compiled bare-metal ELF (QEMU target)
+          "native" – host build, binary run, output returned
+
+    Returns combined stdout + stderr of all sub-commands.
+    """
+    build_dir = os.path.join(QEMU_DIR, "build", mode)
+
+    # --- Configure ---
+    configure_cmd = ["cmake", "-B", build_dir, "-S", QEMU_DIR]
+    if mode == "arm":
+        toolchain = os.path.join(QEMU_DIR, "toolchain-arm-m33.cmake")
+        configure_cmd += ["-DCMAKE_TOOLCHAIN_FILE=" + toolchain]
+
     result = subprocess.run(
-        ["make", "-C", QEMU_DIR, target] if target else ["make", "-C", QEMU_DIR],
+        configure_cmd,
+        capture_output=True, text=True, timeout=60,
+    )
+    out = result.stdout + "\n" + result.stderr
+    if result.returncode != 0:
+        return out
+
+    # --- Build ---
+    result = subprocess.run(
+        ["cmake", "--build", build_dir],
         capture_output=True, text=True, timeout=120,
     )
-    return result.stdout + "\n" + result.stderr
+    out += result.stdout + "\n" + result.stderr
+    if result.returncode != 0:
+        return out
+
+    # --- Native: copy BMP and run the executable ---
+    if mode == "native":
+        bmp_src = os.path.join(TESTS_DIR, "grab_qr.bmp")
+        bmp_dst = os.path.join(QEMU_DIR, "grab_qr.bmp")
+        try:
+            shutil.copy2(bmp_src, bmp_dst)
+        except FileNotFoundError:
+            pass  # binary will report the missing file
+
+        exe = os.path.join(build_dir, "test_quirc_native")
+        result = subprocess.run(
+            [exe],
+            capture_output=True, text=True, timeout=30,
+            cwd=QEMU_DIR,
+        )
+        out += result.stdout + "\n" + result.stderr
+
+    return out
 
 
 class TestNativeQuirc(unittest.TestCase):
@@ -51,11 +103,11 @@ class TestNativeQuirc(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        _make(clean=True)
+        _cmake_clean()
 
     def test_native_decode(self):
         """quirc decodes grab_qr.bmp on the host."""
-        out = _make("native")
+        out = _cmake_build("native")
         self.assertIn("Codes detected:", out,
                        f"Missing detection output.\n{out}")
         self.assertIn("PASS", out, f"Native test did not PASS.\n{out}")
@@ -74,14 +126,14 @@ class TestQemuQuirc(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        # Build the ELF (reuses objects if already compiled by native test)
-        out = _make()
+        # Build the ELF via CMake (ARM cross-compiled)
+        out = _cmake_build("arm")
         if "error:" in out.lower():
             raise RuntimeError(f"ARM build failed:\n{out}")
 
     def _run_qemu(self) -> str:
         """Launch QEMU and return its console output."""
-        elf = os.path.join(QEMU_DIR, "build", "test_quirc.elf")
+        elf = os.path.join(QEMU_DIR, "build", "arm", "test_quirc.elf")
         self.assertTrue(os.path.isfile(elf), f"ELF not found: {elf}")
 
         # BMP is embedded in the ELF — no file copy needed.
