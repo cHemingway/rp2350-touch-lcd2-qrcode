@@ -28,14 +28,16 @@ Run:
 import os
 import shutil
 import subprocess
+import sys
 import unittest
+
+# Ensure tests/ is on sys.path regardless of the runner's cwd.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from build_helpers import has_tool
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 QEMU_DIR  = os.path.join(TESTS_DIR, "qemu_m33")
-
-
-def _has_tool(name: str) -> bool:
-    return shutil.which(name) is not None
 
 
 def _cmake_clean() -> None:
@@ -114,11 +116,11 @@ class TestNativeQuirc(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    _has_tool("arm-none-eabi-gcc"),
+    has_tool("arm-none-eabi-gcc"),
     "arm-none-eabi-gcc not found — skip QEMU tests",
 )
 @unittest.skipUnless(
-    _has_tool("qemu-system-arm"),
+    has_tool("qemu-system-arm"),
     "qemu-system-arm not found — skip QEMU tests",
 )
 class TestQemuQuirc(unittest.TestCase):

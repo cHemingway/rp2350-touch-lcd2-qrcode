@@ -7,8 +7,17 @@
 # ///
 """test_uvc_capture.py – Automated UVC capture & validation tests (unittest).
 
+TestBuildAndFlash runs first (alphabetical ordering) and builds the
+firmware from CMakeLists.txt in the repo root, flashes it via picotool,
+then waits for the USB device to enumerate before the remaining tests run.
+Build and flash steps are skipped automatically when cmake / picotool are
+absent (e.g. CI environments without the Pico SDK).
+
 Requires:
-  - Device flashed and enumerated as "UVC Control" (or override with UVC_DEVICE)
+  - cmake + Pico SDK (for build step)
+  - picotool (for flash step; SDK-managed copy under ~/.pico-sdk is used
+    if picotool is not on PATH)
+  - Device enumerated as "UVC Control" (or override with UVC_DEVICE)
   - ffmpeg in PATH with avfoundation support (macOS) or v4l2 (Linux)
   - Python 3.10+
   - pyserial (for CDC tests; installed automatically by `uv run`)
@@ -16,6 +25,7 @@ Requires:
 Usage:
     uv run tests/test_uvc_capture.py                          # run all tests
     uv run tests/test_uvc_capture.py -k reconnect             # filter by name
+    uv run tests/test_uvc_capture.py -k build                 # build+flash only
     UVC_RUNS=20 uv run tests/test_uvc_capture.py              # more iterations
     UVC_DEVICE=/dev/video0 uv run tests/test_uvc_capture.py   # Linux device
 """
@@ -28,9 +38,23 @@ import re
 import select
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+
+# Ensure the tests/ directory is on sys.path so build_helpers is importable
+# regardless of where the test runner sets cwd (e.g. VS Code picks the repo root).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from build_helpers import (
+    MAIN_UF2,
+    build_firmware,
+    flash_firmware,
+    has_cmake,
+    has_picotool,
+    wait_for_enumeration,
+)
 
 # ── Expected USB device identifiers ─────────────────────────────────
 USB_VID = 0x2E8A
@@ -491,6 +515,39 @@ class _CaptureMixin:
 
 
 # ── Test cases ───────────────────────────────────────────────────────
+
+class TestBuildAndFlash(unittest.TestCase):
+    """Build the RP2350 firmware from source and flash it to the device.
+
+    This class is named so that it sorts *before* all other ``Test*``
+    classes (B < C < F < G < R < S < T), ensuring the remaining
+    hardware-in-the-loop tests always exercise freshly built firmware.
+
+    Skipped automatically when cmake is absent (CI without the Pico SDK)
+    or when picotool cannot reach a connected device.
+    """
+
+    @unittest.skipUnless(has_cmake(), "cmake not found — skip firmware build")
+    def test_build_and_flash(self):
+        """Build firmware with cmake, flash via picotool, await USB enumeration."""
+        ok, log = build_firmware()
+        self.assertTrue(ok, f"Firmware build failed:\n{log[-3000:]}")
+
+        if not has_picotool():
+            self.skipTest("picotool not found — skipping flash step")
+
+        ok, flash_log = flash_firmware()
+        self.assertTrue(
+            ok,
+            f"picotool flash failed:\n{flash_log[-1000:]}",
+        )
+
+        enumerated = wait_for_enumeration(timeout=20.0)
+        self.assertTrue(
+            enumerated,
+            "USB device (CDC port) did not appear within 20 s after flashing",
+        )
+
 
 class TestUSBEnumeration(unittest.TestCase):
     """Verify the device enumerates with the correct VID, PID, product
