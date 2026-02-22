@@ -142,14 +142,14 @@ Info:
 ******************************************************************************/
 UBYTE DEV_Module_Init(void)
 {
-    vreg_set_voltage(VREG_VOLTAGE_1_25);
+    vreg_set_voltage(VREG_VOLTAGE_1_20);
     DEV_Delay_ms(10);
-    set_sys_clock_khz(150 * 1000, true);
+    set_sys_clock_khz(300 * 1000, true);
     clock_configure(
         clk_peri,
         0,                                                
         CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS, 
-        150 * 1000 * 1000,                               
+        300 * 1000 * 1000,                               
         150 * 1000 * 1000                           
     );
 
