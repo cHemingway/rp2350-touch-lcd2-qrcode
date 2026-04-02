@@ -39,7 +39,3 @@ python3 tests/test_qemu_quirc.py -v
 ```
 
 Requires `arm-none-eabi-gcc`, `qemu-system-arm`, and `gtimeout` (or `timeout`).
-
-### TODO/Issues
-- Considerable image tearing prevents QR code decoding working
-    - Not enough RAM for double buffering currently, so need to stop frame and retry
